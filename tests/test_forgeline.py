@@ -2479,3 +2479,430 @@ def test_failed_fill_cannot_skip_to_later_gates(proj, capsys):
     assert o.review(spec)["reviewed"]
     assert o.arch_gate(spec)["passed"]
     assert o.verify_tests(spec)["verified"]
+
+
+def test_scoped_adversary_limits_subprocess_to_exact_declared_python_symbol(proj):
+    from forgeline.gates import grumpy_review
+
+    source = proj / "src" / "worker.py"
+    source.parent.mkdir()
+    source.write_text(
+        "import subprocess as process\n"
+        "def target():\n"
+        "    # subprocess.run is only mentioned in this comment\n"
+        "    return 'subprocess.run is only a string'\n\n"
+        "def legacy():\n"
+        "    return process.run(['legacy-command'])\n",
+        encoding="utf-8",
+    )
+    (proj / "tests").mkdir()
+    (proj / "tests" / "test_worker.py").write_text(
+        "def test_worker(): pass\n", encoding="utf-8"
+    )
+    modules = [{"name": "worker", "path": "src/worker.py"}]
+    scopes = [{"module": "worker", "symbol": "target", "max_lines": 10}]
+
+    scoped_ok, scoped_findings = grumpy_review(
+        proj,
+        source_paths=(path for path in [source]),
+        review_scopes=scopes,
+        declared_modules=modules,
+    )
+    assert scoped_ok, scoped_findings
+    unscoped_ok, unscoped_findings = grumpy_review(proj, source_paths=[source])
+    assert not unscoped_ok
+    assert any("A_SUBPROC" in finding for finding in unscoped_findings)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import subprocess\n    subprocess.run(['x'])\n",
+        "from subprocess import run as execute\n    execute(['x'])\n",
+        "import subprocess as process\n    process.run(['x'])\n",
+        "__import__('subprocess').run(['x'])\n",
+        "import importlib as loader\n    loader.import_module('subprocess').run(['x'])\n",
+        "from importlib import import_module as load\n    load('subprocess').run(['x'])\n",
+        "import subprocess as process\n    getattr(process, 'run')(['x'])\n",
+    ],
+)
+def test_scoped_adversary_rejects_raw_imported_aliased_and_dynamic_subprocess(
+    proj, body
+):
+    from forgeline.gates import grumpy_review
+
+    source = proj / "src" / "worker.py"
+    source.parent.mkdir()
+    source.write_text(
+        "def target():\n"
+        + "".join(f"    {line}" for line in body.splitlines(keepends=True)),
+        encoding="utf-8",
+    )
+    (proj / "tests").mkdir()
+    (proj / "tests" / "test_worker.py").write_text(
+        "def test_worker(): pass\n", encoding="utf-8"
+    )
+    ok, findings = grumpy_review(
+        proj,
+        source_paths=[source],
+        review_scopes=[{"module": "worker", "symbol": "target", "max_lines": 20}],
+        declared_modules=[{"name": "worker", "path": "src/worker.py"}],
+    )
+    assert not ok
+    assert any("A_SUBPROC" in finding for finding in findings)
+
+
+@pytest.mark.parametrize(
+    "source_text",
+    [
+        "import subprocess as process\nalias = process\ndef target():\n    alias.run(['x'])\n",
+        "from subprocess import *\ndef target():\n    run(['x'])\n",
+        "import subprocess as process\ndef target(command=process.run):\n    return command\n",
+        "import subprocess as process\nclass target:\n    def run(self):\n        return process.run(['x'])\n",
+        "import importlib\nloader = importlib.import_module\ndef target():\n    loader('subprocess')\n",
+        "loader = __import__\ndef target():\n    loader('subprocess')\n",
+        "from builtins import __import__ as load\ndef target(name):\n    return load(name).run(['x'])\n",
+        "import builtins as bi\ndef target(name):\n    return bi.__import__(name).run(['x'])\n",
+        "import builtins as bi\nload = bi.__import__\ndef target(name):\n    return load(name).run(['x'])\n",
+        "import builtins as bi\ndef target(name):\n    return getattr(bi, '__import__')(name).run(['x'])\n",
+    ],
+)
+def test_scoped_adversary_rejects_module_alias_chains_and_wildcard_imports(
+    proj, source_text
+):
+    from forgeline.gates import grumpy_review
+
+    source = proj / "src" / "worker.py"
+    source.parent.mkdir()
+    source.write_text(source_text, encoding="utf-8")
+    (proj / "tests").mkdir()
+    (proj / "tests" / "test_worker.py").write_text(
+        "def test_worker(): pass\n", encoding="utf-8"
+    )
+    ok, findings = grumpy_review(
+        proj,
+        source_paths=[source],
+        review_scopes=[{"module": "worker", "symbol": "target", "max_lines": 20}],
+        declared_modules=[{"name": "worker", "path": "src/worker.py"}],
+    )
+    assert not ok
+    assert any("A_SUBPROC" in finding for finding in findings)
+
+
+@pytest.mark.parametrize(
+    "scopes,modules,expected",
+    [
+        ([], [{"name": "worker", "path": "src/worker.py"}], "non-empty list"),
+        (None, [{"name": "worker", "path": "src/worker.py"}], "non-empty list"),
+        (
+            [
+                {
+                    "module": "worker",
+                    "symbol": "target",
+                    "max_lines": 10,
+                    "note": "unreviewed",
+                }
+            ],
+            [{"name": "worker", "path": "src/worker.py"}],
+            "only module, symbol, and max_lines",
+        ),
+        (
+            [{"module": "missing", "symbol": "target", "max_lines": 10}],
+            [{"name": "worker", "path": "src/worker.py"}],
+            "unknown declared module",
+        ),
+        (
+            [{"module": "worker", "symbol": "target", "max_lines": 1001}],
+            [{"name": "worker", "path": "src/worker.py"}],
+            "max_lines",
+        ),
+        (
+            [
+                {"module": "worker", "symbol": "target", "max_lines": 10},
+                {"module": "worker", "symbol": "target", "max_lines": 10},
+            ],
+            [{"name": "worker", "path": "src/worker.py"}],
+            "duplicate symbol",
+        ),
+        (
+            [{"module": "worker", "symbol": "target", "max_lines": 1}],
+            [{"name": "worker", "path": "src/worker.py"}],
+            "exceeds max_lines",
+        ),
+        (
+            [{"module": "worker", "symbol": "missing", "max_lines": 10}],
+            [{"name": "worker", "path": "src/worker.py"}],
+            "expected one exact",
+        ),
+        (
+            [{"module": "worker", "symbol": "target", "max_lines": 10}],
+            [{"name": "worker", "path": "../outside.py"}],
+            "escapes source root",
+        ),
+        (
+            [{"module": "worker", "symbol": "target", "max_lines": 10}],
+            [{"name": "worker", "path": "src/worker.js"}],
+            "only Python AST",
+        ),
+    ],
+)
+def test_scoped_adversary_invalid_scopes_fail_closed(proj, scopes, modules, expected):
+    from forgeline.gates import grumpy_review
+
+    source = proj / "src" / "worker.py"
+    source.parent.mkdir()
+    source.write_text("def target():\n    return 'ok'\n", encoding="utf-8")
+    (proj / "tests").mkdir()
+    (proj / "tests" / "test_worker.py").write_text(
+        "def test_worker(): pass\n", encoding="utf-8"
+    )
+    ok, findings = grumpy_review(
+        proj,
+        source_paths=[source],
+        review_scopes=scopes,
+        declared_modules=modules,
+    )
+    assert not ok
+    assert any(
+        "A_REVIEW_SCOPE" in finding and expected in finding for finding in findings
+    )
+
+
+def test_orchestrator_reports_scoped_adversary_boundary_and_rejects_null_scopes(proj):
+    spec_path = proj / "notifier.ssat.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["review_scopes"] = [{"module": "sender", "symbol": "send", "max_lines": 20}]
+    spec_path.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    fill_good(proj)
+    orchestrator = Orchestrator(proj, "notifier")
+    orchestrator.store.set_state(State.FILLED)
+
+    scoped = orchestrator.review(spec_path)
+    assert scoped["adversary_scope"]["mode"] == "explicit_symbols"
+    assert (
+        "not a full-module safety certificate" in scoped["adversary_scope"]["coverage"]
+    )
+
+    spec["review_scopes"] = None
+    spec_path.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    orchestrator.store.set_state(State.FILLED)
+    rejected = orchestrator.review(spec_path)
+    assert rejected["reviewed"] is False
+    assert any("A_REVIEW_SCOPE" in finding for finding in rejected["findings"])
+
+
+def test_cloudflare_sql_exec_exception_requires_bound_static_ast_proof(
+    proj, monkeypatch
+):
+    from forgeline import source_scope
+    from forgeline.gates.qa_audit import qa_audit
+
+    node = shutil.which("node")
+    compiler = source_scope._typescript_module_path(
+        node, Path(__file__).resolve().parents[1]
+    )
+    assert node and compiler
+    monkeypatch.setattr(
+        source_scope, "_typescript_module_path", lambda _node, _root: compiler
+    )
+    feature = proj / "services" / "counter.ts"
+    feature.parent.mkdir()
+    feature.write_text(
+        'import { DurableObject as BaseDO } from "cloudflare:workers";\n'
+        "export class Counter extends BaseDO {\n"
+        '  constructor(ctx: any, env: any) { super(ctx, env); this.ctx.blockConcurrencyWhile(async () => { this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS counters (id TEXT)"); }); }\n'
+        '  find(id: string) { const note = "🧪"; return this.ctx.storage.sql.exec("SELECT value FROM counters WHERE id = ?", id); }\\n'
+        "}\n",
+        encoding="utf-8",
+    )
+
+    report = qa_audit(proj, source_paths=[feature])
+    assert report.security_score == 100
+    assert not any(item.startswith("QA_SEC") for item in report.findings)
+    assert report.metrics["unknown_security_calls"] == []
+
+    feature.write_text(
+        'import { DurableObject as BaseDO } from "cloudflare:workers";\n'
+        "export class Counter extends BaseDO {\n"
+        "  find(query: string) { return this.ctx.storage.sql.exec(query); }\n"
+        '  spread(values: unknown[]) { return this.ctx.storage.sql.exec("SELECT ?", ...values); }\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    report = qa_audit(proj, source_paths=[feature])
+    assert any("exec() - arbitrary code execution" in item for item in report.findings)
+    assert any(
+        "dynamic or spread SQL argument" in item
+        for item in report.metrics["unknown_security_calls"]
+    )
+
+
+def test_cloudflare_sql_exec_does_not_hide_unproven_or_nested_dangerous_calls(
+    proj, monkeypatch
+):
+    from forgeline import source_scope
+    from forgeline.gates.qa_audit import qa_audit
+
+    node = shutil.which("node")
+    compiler = source_scope._typescript_module_path(
+        node, Path(__file__).resolve().parents[1]
+    )
+    assert node and compiler
+    monkeypatch.setattr(
+        source_scope, "_typescript_module_path", lambda _node, _root: compiler
+    )
+    feature = proj / "services" / "unsafe-sql.ts"
+    feature.parent.mkdir()
+    feature.write_text(
+        'import { DurableObject } from "cloudflare:workers";\n'
+        "export class Counter extends DurableObject {\n"
+        '  changed() { this.ctx = {} as never; return this.ctx.storage.sql.exec("SELECT 1"); }\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    assert source_scope.analyze_source(feature, proj)["safe_sql_exec_spans"] == []
+    computed_and_destructured_writes = (
+        'import { DurableObject } from "cloudflare:workers";\n'
+        'class Computed extends DurableObject { run(key: string) { this[key] = {}; return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class ComputedCtx extends DurableObject { run() { this["ctx"] = {}; return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class Destructured extends DurableObject { run() { ({ctx: this.ctx} = {} as any); return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class CtxField extends DurableObject { ctx = {}; run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class CtxStringField extends DurableObject { "ctx" = {}; run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class CtxMethod extends DurableObject { ctx() {} run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class CtxGetter extends DurableObject { get ctx() { return {}; } run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class CtxSetter extends DurableObject { set ctx(value: any) {} run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class Define extends DurableObject { run() { Object.defineProperty(this, "ctx", {value: {}}); return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class NestedPath extends DurableObject { run() { this.ctx.storage["sql"] = {}; return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class ComputedField extends DurableObject { ["ctx"] = {}; run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class ComputedGetter extends DurableObject { get ["ctx"]() { return {}; } run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class MutatedCapture extends DurableObject { constructor(ctx: any, env: any) { super(ctx, env); this.ctx = ctx; Object.assign(this.ctx, {storage: {}}); } run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+    )
+    feature.write_text(computed_and_destructured_writes, encoding="utf-8")
+    assert source_scope.analyze_source(feature, proj)["safe_sql_exec_spans"] == []
+    feature.write_text(
+        'import { DurableObject } from "cloudflare:workers";\n'
+        'class Rebound extends DurableObject { constructor(ctx: any, env: any) { super(ctx, env); this.ctx = ctx; ctx.storage.sql.exec("SELECT 1"); } }\n',
+        encoding="utf-8",
+    )
+    assert source_scope.analyze_source(feature, proj)["safe_sql_exec_spans"] == []
+    feature.write_text(
+        'import { DurableObject } from "cloudflare:workers";\n'
+        'class Shadowed extends DurableObject { run(ctx: any) { return ctx.storage.sql.exec("SELECT 1"); } }\n',
+        encoding="utf-8",
+    )
+    assert source_scope.analyze_source(feature, proj)["safe_sql_exec_spans"] == []
+
+    feature.write_text(
+        'import { DurableObject } from "cloudflare:workers";\n'
+        'import * as child_process from "node:child_process";\n'
+        "export class Counter extends DurableObject {\n"
+        '  shadowed() { const ctx = this.ctx; return ctx.storage.sql.exec("SELECT 1"); }\n'
+        '  nested(value: string) { return this.ctx.storage.sql.exec("SELECT ?", eval(value)); }\n'
+        "  process(value: string) { child_process.exec(value); }\n"
+        "  bare(value: string) { exec(value); }\n"
+        "}\n"
+        'class ChangedCounter extends DurableObject { changed() { this.ctx = {} as never; return this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'class FakeDO { run() { this.ctx.storage.sql.exec("SELECT 1"); } }\n'
+        'function nestedShadow(DurableObject: any) { class Nested extends DurableObject { run() { return this.ctx.storage.sql.exec("SELECT 1"); } } }\n',
+        encoding="utf-8",
+    )
+
+    parsed = source_scope.analyze_source(feature, proj)
+    assert len(parsed["safe_sql_exec_spans"]) == 1
+    report = qa_audit(proj, source_paths=[feature])
+    security = [item for item in report.findings if item.startswith("QA_SEC")]
+    assert any("exec() - arbitrary code execution" in item for item in security)
+    assert any("eval() - arbitrary code execution" in item for item in security)
+    assert report.security_score < 100
+
+
+def test_typescript_security_spans_fail_closed_when_source_changes_during_parse(
+    proj, monkeypatch
+):
+    from forgeline import source_scope
+    from forgeline.gates.qa_audit import qa_audit
+
+    node = shutil.which("node")
+    compiler = source_scope._typescript_module_path(
+        node, Path(__file__).resolve().parents[1]
+    )
+    assert node and compiler
+    monkeypatch.setattr(
+        source_scope, "_typescript_module_path", lambda _node, _root: compiler
+    )
+    feature = proj / "services" / "changed-during-parse.ts"
+    feature.parent.mkdir()
+    feature.write_text(
+        'import { DurableObject } from "cloudflare:workers";\n'
+        'class Counter extends DurableObject { run() { return this.ctx.storage.sql.exec("SELECT 1"); } }\n',
+        encoding="utf-8",
+    )
+    parse_source = source_scope._typescript_compiler_parse
+
+    def change_file_between_python_and_node_reads(
+        node_path, source_path, root, *, language="typescript"
+    ):
+        source_path.write_text(
+            'import { DurableObject } from "cloudflare:workers";\n'
+            "class Counter extends DurableObject { run(query: string) { return this.ctx.storage.sql.exec(query); } }\n",
+            encoding="utf-8",
+        )
+        return parse_source(node_path, source_path, root, language=language)
+
+    monkeypatch.setattr(
+        source_scope,
+        "_typescript_compiler_parse",
+        change_file_between_python_and_node_reads,
+    )
+
+    report = qa_audit(proj, source_paths=[feature])
+    assert any(
+        item.startswith("QA_PARSER_UNSUPPORTED services/changed-during-parse.ts:")
+        for item in report.findings
+    )
+    assert report.grade == "F"
+    assert not report.passed
+
+
+def test_cloudflare_sql_exec_spans_survive_crlf_and_mixed_newlines(proj, monkeypatch):
+    from forgeline import source_scope
+    from forgeline.gates.qa_audit import qa_audit
+
+    node = shutil.which("node")
+    compiler = source_scope._typescript_module_path(
+        node, Path(__file__).resolve().parents[1]
+    )
+    assert node and compiler
+    monkeypatch.setattr(
+        source_scope, "_typescript_module_path", lambda _node, _root: compiler
+    )
+    feature = proj / "services" / "line-endings.ts"
+    feature.parent.mkdir()
+
+    cases = (
+        (
+            feature,
+            'import { DurableObject } from "cloudflare:workers";\n'
+            "class Counter extends DurableObject {\n"
+            '  run() { return this.ctx.storage.sql.exec("SELECT 1"); }\n'
+            "}\n",
+            "\r\n",
+        ),
+        (
+            proj / "services" / "line-endings.mjs",
+            'import { DurableObject } from "cloudflare:workers";\r\n'
+            "class Counter extends DurableObject {\n"
+            '  run() { const note = "🧪"; return this.ctx.storage.sql.exec("SELECT 1"); }\r'
+            "}\n",
+            None,
+        ),
+    )
+    for target, source, newline in cases:
+        if target.parent != feature.parent:
+            target.parent.mkdir(parents=True)
+        raw_source = source.replace("\n", newline) if newline else source
+        target.write_bytes(raw_source.encode("utf-8"))
+        report = qa_audit(proj, source_paths=[target])
+        assert report.security_score == 100
+        assert not any(item.startswith("QA_SEC") for item in report.findings)
+        assert report.metrics["unknown_security_calls"] == []
