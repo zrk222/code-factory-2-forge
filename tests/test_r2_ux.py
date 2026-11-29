@@ -133,7 +133,7 @@ def test_handoff_uses_the_slugged_goldens_directory(proj):
     (proj / "specs" / "pay-out.md").write_text(SPEC, encoding="utf-8")
     result = Orchestrator(proj, "pay-out").handoff_decisions(Path("specs/pay-out.md"))
     assert result["state"] == "needs_goldens"
-    assert result["goldens"].endswith("goldens/pay_out_decisions/cases.jsonl")
+    assert Path(result["goldens"]) == proj / "goldens" / "pay_out_decisions" / "cases.jsonl"
     assert result["next_argv"][:2] == ["hsf", "goldens-draft"]
     golden = proj / "goldens" / "pay_out_decisions" / "cases.jsonl"
     golden.parent.mkdir(parents=True)
