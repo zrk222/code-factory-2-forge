@@ -335,6 +335,12 @@ feature evidence. Dependency, build, cache, virtual-environment, and generated
 receipt trees are pruned before either scan. Disappearing optional paths are
 reported as skipped instead of crashing the gate.
 
+Repeated runs are fast: each file's test-independent facts (functions, complexity, docs, parser status,
+security findings) are cached under `.forge/qa-cache/` by content, parser and ForgeLine code, and every
+JavaScript/TypeScript file is parsed in one Node process. Whether a function is tested, every total and the
+grade are recomputed on each run, so a warm report is byte-identical to a cold one (CI checks this). Set
+`FORGE_QA_CACHE=0` to skip the cache.
+
 Source parsing is extension-aware: Python uses its AST; JavaScript uses Node;
 TypeScript uses its compiler when available and Node 22 for ordinary `.ts`
 syntax. TSX requires the compiler. An unavailable parser is reported as

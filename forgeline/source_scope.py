@@ -534,8 +534,9 @@ def validate_generated_script(source: str, target: Path) -> str:
         temporary.unlink(missing_ok=True)
 
 
-def _analyze_javascript(path: Path, root: Path, text: str, node: str) -> dict:
-    compiler = _typescript_compiler_parse(node, path, root, language="javascript")
+def _analyze_javascript(path: Path, root: Path, text: str, node: str, compiler=False) -> dict:
+    if compiler is False:
+        compiler = _typescript_compiler_parse(node, path, root, language="javascript")
     if compiler is not None:
         if compiler.get("source_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest():
             return {"status": "parser_unsupported", "language": "javascript", "text": text,
@@ -558,8 +559,9 @@ def _analyze_javascript(path: Path, root: Path, text: str, node: str) -> dict:
             "advisory_functions": functions, "parser": "node-check", "function_metrics_status": "advisory"}
 
 
-def _analyze_typescript(path: Path, root: Path, text: str, node: str) -> dict:
-    compiler = _typescript_compiler_parse(node, path, root)
+def _analyze_typescript(path: Path, root: Path, text: str, node: str, compiler=False) -> dict:
+    if compiler is False:
+        compiler = _typescript_compiler_parse(node, path, root)
     if compiler is not None:
         if compiler.get("source_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest():
             return {"status": "parser_unsupported", "language": "typescript", "text": text,
@@ -619,6 +621,79 @@ def analyze_source(path: Path, root: Path) -> dict:
 
 
 _SCRIPT_ANALYSES: dict[tuple[str, str, str, str], dict] = {}
+
+
+def script_parser_identity(path: Path, root: Path) -> list:
+    """What decides a JS/TS parse besides the file: the Node binary and the project's TypeScript compiler."""
+    if language_for(Path(path)) not in {"javascript", "typescript"}:
+        return []
+    node = shutil.which("node")
+    compiler = _typescript_module_path(node, Path(root)) if node else None
+    stamp = None
+    if compiler:
+        try:
+            info = Path(compiler).stat()
+            stamp = [info.st_size, info.st_mtime_ns]
+        except OSError:
+            stamp = None
+    return [node, compiler, stamp]
+
+
+_NODE_BATCH = r"""
+const fs = require('fs'); const vm = require('vm');
+const body = fs.readFileSync(process.argv[2], 'utf8');
+const jobs = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const out = {};
+for (const [file, mode] of jobs) {
+  let printed = null;
+  const sandbox = {require, console: {log: text => { printed = text; }},
+                   process: {argv: ['node', 'forge-ts-ast.cjs', file, mode], env: process.env}};
+  try { vm.runInNewContext(body, sandbox, {filename: 'forge-ts-ast.cjs'}); out[file] = printed === null ? null : JSON.parse(printed); }
+  catch (error) { out[file] = null; }
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def _batch_compiler_parse(node: str, compiler: str, jobs: list[list[str]], root: Path) -> dict:
+    """Run the per-file AST script for many files in one Node process (the compiler loads once)."""
+    with tempfile.TemporaryDirectory(prefix="forge-ts-batch-") as temporary:
+        directory = Path(temporary)
+        (directory / "ast.cjs").write_text(_NODE_TYPESCRIPT_AST, encoding="utf-8")
+        (directory / "jobs.json").write_text(json.dumps(jobs), encoding="utf-8")
+        (directory / "batch.cjs").write_text(_NODE_BATCH, encoding="utf-8")
+        try:
+            completed = subprocess.run(
+                [node, str(directory / "batch.cjs"), str(directory / "ast.cjs"), str(directory / "jobs.json")],
+                cwd=root, env={**os.environ, "FORGELINE_TYPESCRIPT_PATH": compiler},
+                capture_output=True, text=True, timeout=10 + 2 * len(jobs), check=False)
+            return json.loads(completed.stdout) if completed.returncode == 0 else {}
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return {}
+
+
+def prime_script_analyses(paths, root: Path) -> None:
+    """Fill the per-process parse cache for every JS/TS file at once; any file the batch misses is parsed
+    later exactly as before, so the batch can only save time."""
+    root = Path(root)
+    node = shutil.which("node")
+    compiler = _typescript_module_path(node, root) if node else None
+    pending = {}
+    for path in map(Path, paths):
+        language = language_for(path)
+        text = read_text(path, []) if language in {"javascript", "typescript"} else None
+        if text is None:
+            continue
+        key = (str(path.resolve()), str(root.resolve()), node, hashlib.sha256(text.encode("utf-8")).hexdigest())
+        if key not in _SCRIPT_ANALYSES:
+            pending[str(path)] = (path, language, text, key)
+    if not compiler or len(pending) < 2:
+        return
+    results = _batch_compiler_parse(node, compiler, [[name, item[1]] for name, item in pending.items()], root)
+    for name, (path, language, text, key) in pending.items():
+        if isinstance(results.get(name), dict):
+            parser = _analyze_javascript if language == "javascript" else _analyze_typescript
+            _SCRIPT_ANALYSES[key] = parser(path, root, text, node, compiler=results[name])
 
 
 def _javascript_functions(source: str) -> list[dict]:
