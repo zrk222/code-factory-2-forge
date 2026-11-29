@@ -2816,6 +2816,32 @@ def test_cloudflare_sql_exec_does_not_hide_unproven_or_nested_dangerous_calls(
     assert report.security_score < 100
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("const pattern = /x/; pattern.exec('x');", set()),
+        ("const pattern = /x/; function f(pattern) { pattern.exec('x'); }", {"exec"}),
+        ("const pattern = /x/; const alias = pattern; pattern.exec('x');", {"exec"}),
+        ("const pattern = /x/; pattern.exec(eval('x'));", {"eval"}),
+        ("const pattern = getMatcher(); pattern.exec('x');", {"exec"}),
+    ],
+)
+def test_javascript_qa_resolves_only_unique_regex_exec_receivers(proj, monkeypatch, body, expected):
+    from forgeline import source_scope
+    from forgeline.gates.qa_audit import qa_audit
+
+    node = shutil.which("node")
+    compiler = source_scope._typescript_module_path(node, Path(__file__).resolve().parents[1])
+    assert node and compiler
+    monkeypatch.setattr(source_scope, "_typescript_module_path", lambda _node, _root: compiler)
+    feature = proj / "version.mjs"
+    feature.write_text(body, encoding="utf-8")
+    findings = qa_audit(proj, source_paths=[feature]).findings
+    observed = {name for name in ("exec", "eval") if
+                any(item.startswith("QA_SEC") and f"{name}()" in item for item in findings)}
+    assert observed == expected
+
+
 def test_typescript_security_spans_fail_closed_when_source_changes_during_parse(
     proj, monkeypatch
 ):

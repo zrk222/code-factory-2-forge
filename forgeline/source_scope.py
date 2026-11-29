@@ -325,9 +325,43 @@ function enclosingDurableObject(call) {
   }
   return null;
 }
+const regexpBindings = new Map();
+const identifierCounts = new Map();
+for (const statement of tree.statements) {
+  if (!ts.isVariableStatement(statement) || statement.modifiers?.length
+      || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+  for (const declaration of statement.declarationList.declarations) {
+    if (ts.isIdentifier(declaration.name) && declaration.initializer
+        && declaration.initializer.kind === ts.SyntaxKind.RegularExpressionLiteral) {
+      regexpBindings.set(declaration.name.text, declaration);
+    }
+  }
+}
+function countIdentifiers(node) {
+  if (ts.isIdentifier(node) && regexpBindings.has(node.text)) {
+    identifierCounts.set(node.text, (identifierCounts.get(node.text) ?? 0) + 1);
+  }
+  ts.forEachChild(node, countIdentifiers);
+}
+if (regexpBindings.size) countIdentifiers(tree);
+const safeRegexpExecSpans = [];
+function identifierSpan(node) {
+  const start = tree.getLineAndCharacterOfPosition(node.getStart(tree));
+  const end = tree.getLineAndCharacterOfPosition(node.end);
+  return [start.line, start.character, end.line, end.character];
+}
 const safeSqlExecSpans = [];
 const unknownSqlExecs = [];
 function inspectCalls(node) {
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+      && node.expression.name.text === 'exec' && ts.isIdentifier(node.expression.expression)) {
+    const receiver = node.expression.expression;
+    const binding = regexpBindings.get(receiver.text);
+    // Require an unexported literal binding used only by this call.
+    if (binding && identifierCounts.get(receiver.text) === 2 && binding.end < receiver.pos) {
+      safeRegexpExecSpans.push(identifierSpan(node.expression.name));
+    }
+  }
   if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
       && node.expression.name.text === 'exec' && exactSqlReceiver(node.expression.expression)
       && enclosingDurableObject(node)) {
@@ -349,7 +383,7 @@ inspectCalls(tree);
 const normalizedSource = source.replace(/\r\n?/g, '\n');
 const sourceSha256 = crypto.createHash('sha256').update(normalizedSource, 'utf8').digest('hex');
 console.log(JSON.stringify({errors, functions, safe_sql_exec_spans: safeSqlExecSpans,
-  unknown_sql_execs: unknownSqlExecs, source_sha256: sourceSha256}));
+  safe_regexp_exec_spans: safeRegexpExecSpans, unknown_sql_execs: unknownSqlExecs, source_sha256: sourceSha256}));
 """
 
 
@@ -546,6 +580,7 @@ def _analyze_javascript(path: Path, root: Path, text: str, node: str, compiler=F
                     "error": "; ".join(compiler["errors"])}
         return {"status": "ok", "language": "javascript", "text": text, "functions": compiler["functions"],
                 "safe_sql_exec_spans": compiler.get("safe_sql_exec_spans", []),
+                "safe_regexp_exec_spans": compiler.get("safe_regexp_exec_spans", []),
                 "unknown_sql_execs": compiler.get("unknown_sql_execs", []),
                 "parser": "typescript-compiler", "function_metrics_status": "exact"}
     try:
@@ -571,6 +606,7 @@ def _analyze_typescript(path: Path, root: Path, text: str, node: str, compiler=F
                     "error": "; ".join(compiler["errors"])}
         return {"status": "ok", "language": "typescript", "text": text, "functions": compiler["functions"],
                 "safe_sql_exec_spans": compiler.get("safe_sql_exec_spans", []),
+                "safe_regexp_exec_spans": compiler.get("safe_regexp_exec_spans", []),
                 "unknown_sql_execs": compiler.get("unknown_sql_execs", []),
                 "parser": "typescript-compiler", "function_metrics_status": "exact"}
     if path.suffix.lower() == ".tsx":

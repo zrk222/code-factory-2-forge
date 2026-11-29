@@ -395,10 +395,12 @@ def _record_security(report: QAReport, path: Path, parsed: dict, text: str, root
                 f"{relative}:sql.exec line {item['line']} has a dynamic or spread SQL argument"
             )
         # The TypeScript compiler AST has positively identified the exact
-        # Cloudflare SQLite call head. Mask only its `exec` identifier: nested
+        # Cloudflare SQLite or unaliased RegExp call head. Mask only its `exec` identifier: nested
         # argument calls and every other exec/eval occurrence remain visible to
         # SEC_PATTERNS. Without that AST evidence there is no exception.
-        spans = parsed.get("safe_sql_exec_spans", []) if parsed.get("parser") == "typescript-compiler" else []
+        spans = []
+        if parsed.get("parser") == "typescript-compiler":
+            spans = [*parsed.get("safe_sql_exec_spans", []), *parsed.get("safe_regexp_exec_spans", [])]
         if spans:
             chars = list(security_text)
             lines = security_text.splitlines(keepends=True)
