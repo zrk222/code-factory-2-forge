@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +33,12 @@ class QAReport:
     @property
     def passed(self) -> bool:
         return self.grade in ("A", "B") and self.security_score >= 80 and self.max_complexity <= COMPLEXITY_LIMIT
+
+    @property
+    def untested(self) -> list[str]:
+        """One line per function the attribution floor counts as untested, so a failure names what to fix."""
+        return [f"QA_UNTESTED {metric['function']} - no test file mentions this name"
+                for metric in self.function_metrics if not metric["tested"]]
 
     @property
     def attribution(self):
@@ -280,8 +287,21 @@ def _is_test(path: Path) -> bool:
     return path.name.startswith("test_") or path.parent.name in {"tests", "test", "__tests__"} or ".test." in path.name or ".spec." in path.name
 
 
+@functools.lru_cache(maxsize=2)
+def _test_tokens(test_text: str) -> frozenset[str]:
+    """Every maximal word run in the test text, built once per audit instead of one regex scan per function."""
+    return frozenset(re.findall(r"\w+", test_text))
+
+
+def _mentioned(name: str, test_text: str) -> bool:
+    # For a name made only of word characters, `\bname\b` matches exactly when name is a maximal word run.
+    if re.fullmatch(r"\w+", name):
+        return name in _test_tokens(test_text)
+    return bool(re.search(rf"\b{re.escape(name)}\b", test_text))
+
+
 def _metric(report: QAReport, path: Path, name: str, complexity: int, documented: bool, test_text: str, root: Path) -> None:
-    tested = bool(re.search(rf"\b{re.escape(name)}\b", test_text)) and not name.startswith("<anonymous")
+    tested = _mentioned(name, test_text) and not name.startswith("<anonymous")
     report.function_metrics.append({
         "function": f"{path.relative_to(root).as_posix()}:{name}", "complexity": complexity,
         "tested": tested, "documented": documented,
@@ -293,6 +313,9 @@ def _source_paths(root: Path, source_paths: Iterable[Path] | None, report: QARep
         inventory = iter_source_files(root, suffixes=SOURCE_SUFFIXES, skipped=report.skipped_paths)
         tests = [path for path in inventory if _is_test(path)]
     else:
+        from ..source_scope import unresolved_paths
+        source_paths = list(source_paths)
+        report.skipped_paths.extend(unresolved_paths([Path(path) for path in source_paths], SOURCE_SUFFIXES))
         inventory = iter_source_files(root, paths=source_paths, skipped=report.skipped_paths)
         tests = [path for path in iter_source_files(root, suffixes=SOURCE_SUFFIXES, skipped=report.skipped_paths)
                  if _is_test(path)]

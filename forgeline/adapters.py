@@ -24,6 +24,9 @@ state machine:
    - SMOKED: run `forge ship <feature>`.
    Once bodies are filled, `forge advance <feature>` runs the gate commands that
    status names, in order, and stops at the first human gate or failure.
+   Other commands status may name: `forge new <feature>` (starter SSAT + smoke
+   manifest), `forge expand <feature>`, `forge gate architected <feature> <ssat>`
+   (human approval), `forge fill <feature> <ssat>`, `forge arch-gate <feature> <ssat>`.
 3. Between phases your context resets. The disk + `forge status` are the truth.
 4. Decision logic (ordered business rules) is NEVER coded inline — it routes to
    the Harness Software Factory via the spec's decision table.
@@ -44,8 +47,28 @@ AGENT_TARGETS = {
     "generic":  ["AGENT.md"],
 }
 
+BLOCK_START, BLOCK_END = "<!-- forge-skill:start -->", "<!-- forge-skill:end -->"
+
+
+def _wire(dst: Path) -> None:
+    """Keep the user's file: replace only ForgeLine's marked block, or append it when absent."""
+    block = f"{BLOCK_START}\n{SKILL_CONTRACT}{BLOCK_END}\n"
+    if not dst.exists():
+        dst.write_text(block, encoding="utf-8")
+        return
+    text = dst.read_text(encoding="utf-8")
+    start, end = text.find(BLOCK_START), text.find(BLOCK_END)
+    if start != -1 and end > start:
+        text = text[:start] + block + text[end + len(BLOCK_END):].lstrip("\n")
+    elif text.strip() == SKILL_CONTRACT.strip():  # written whole by an older ForgeLine
+        text = block
+    else:
+        text = text.rstrip("\n") + "\n\n" + block
+    dst.write_text(text, encoding="utf-8")
+
+
 def wire_agent(root: Path, agent: str) -> list[Path]:
-    """Write the entry-point skill contract wherever the named agent reads it.
+    """Add the entry-point skill contract wherever the named agent reads it, never overwriting other content.
     Unknown agents fall back to AGENTS.md (the emerging cross-tool default)."""
     root = Path(root); created = []
     key = {"claude-code": "claude", "claude code": "claude"}.get(agent, agent)
@@ -53,6 +76,6 @@ def wire_agent(root: Path, agent: str) -> list[Path]:
     for rel in targets:
         dst = root/rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(SKILL_CONTRACT)
+        _wire(dst)
         created.append(dst)
     return created

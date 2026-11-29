@@ -80,12 +80,24 @@ pip install -e ".[dev]"
 Then:
 ```bash
 forge demo                 # 60-sec: watch it catch its own bad output, learn, ship
-forge init
-forge agent claude         # wire your agent (see full list below)
-forge status <feature>     # the state machine names the ONE next action
-forge optimize-pr <feature> # bounded PR hardening loop plan
-pytest -q                  # full ForgeLine suite
+forge new billing          # starter SSAT + smoke manifest; edit both
+forge advance billing      # runs expand, stops at the human gate
+forge gate architected billing billing.ssat.yaml   # approve these exact SSAT bytes
+forge advance billing      # scaffolds, then stops: implement the bodies and tests
+forge advance billing      # fill -> review -> arch-gate -> verify-tests -> smoke -> ship
 ```
+
+`forge status <feature>` names the one next action at any point; `forge agent claude` adds the
+entry-point contract to your agent file without overwriting it; `forge optimize-pr <feature>` plans the
+PR hardening loop; `pytest -q` runs the ForgeLine suite.
+
+### Changing a shipped feature
+
+A shipped run stays sealed. When its inputs change, `forge verify-tests <feature> <ssat>` lists what
+changed under `changed` and prints the second-iteration path in `next`: start a new run over the same
+files (`forge expand <feature>_v2`), copy `smoke/<feature>.json` to `smoke/<feature>_v2.json`, approve
+with `forge gate architected <feature>_v2 <ssat>`, then `forge architect <feature>_v2 <ssat> --adopt-existing`
+and `forge advance <feature>_v2`.
 
 ## PR hardening loop
 

@@ -44,3 +44,31 @@ jobs:
       - run: echo "${GITHUB_WORKSPACE}/.forge-tsc/node_modules/.bin" >> "$GITHUB_PATH"
       - run: echo "NODE_PATH=${GITHUB_WORKSPACE}/.forge-tsc/node_modules" >> "$GITHUB_ENV"
       - run: python -m pytest -q tests/test_forgeline.py -k typescript
+  cross-brick:
+    # The SpecLine/HSF handoff tests skip without the sibling bricks; this job installs them so they run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: zrk222/code-factory-1-spec
+          ref: 43e121bb89ab778b03468190af7f30f065d8c09a
+          path: .bricks/specline
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: zrk222/code-factory-3-compile
+          ref: f69487a76f84faab908b80a4f603c3eaa27bce4a
+          path: .bricks/hsf
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]" -e .bricks/specline -e .bricks/hsf
+      - name: handoff tests run, none skipped
+        run: |
+          python -m pytest -q -rs tests/test_speed_and_handoff.py tests/test_r2_ux.py tests/test_forgeline.py -k "handoff" | tee handoff.log
+          ! grep -q "SKIPPED" handoff.log
+      - name: demo runs from a wheel, not only a checkout
+        run: |
+          python -m pip wheel . -w /tmp/wheel --no-deps
+          python -m pip install --target /tmp/site /tmp/wheel/*.whl
+          cd /tmp && PYTHONPATH=/tmp/site python -c "from forgeline.demo import run; run()"

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import copy
+import hashlib
 import json
 import os
 import re
@@ -102,6 +104,13 @@ def declared_paths(root: Path, ssat: dict) -> list[Path]:
     return paths
 
 
+def unresolved_paths(paths: list[Path], suffixes) -> list[str]:
+    """Declared modules that are missing or not a supported source file; scoped QA must not grade them as clean."""
+    wanted = {suffix.lower() for suffix in suffixes}
+    return [f"{path}: declared module missing or unsupported" for path in paths
+            if not path.is_file() or path.suffix.lower() not in wanted]
+
+
 _NODE_TYPESCRIPT_AST = r"""
 const fs = require('fs');
 const ts = require(process.env.FORGELINE_TYPESCRIPT_PATH || 'typescript');
@@ -183,8 +192,9 @@ console.log(JSON.stringify({errors, functions}));
 """
 
 
+@lru_cache(maxsize=32)
 def _typescript_module_path(node: str, root: Path) -> str | None:
-    """Resolve a project's TypeScript compiler from the project, not ForgeLine."""
+    """Resolve a project's TypeScript compiler from the project, not ForgeLine (once per process and root)."""
     resolver = "try { process.stdout.write(require.resolve('typescript')); } catch (_) { process.exit(1); }"
     for candidate in (Path(root).resolve(), *Path(root).resolve().parents):
         try:
@@ -429,8 +439,15 @@ def analyze_source(path: Path, root: Path) -> dict:
     node = shutil.which("node")
     if node is None:
         return {"status": "parser_unsupported", "language": language, "text": text, "reason": "node is unavailable"}
-    parser = _analyze_javascript if language == "javascript" else _analyze_typescript
-    return parser(path, Path(root), text, node)
+    # review runs judge, adversary and QA over the same files: parse each exact text once per process
+    key = (str(path.resolve()), str(Path(root).resolve()), node, hashlib.sha256(text.encode("utf-8")).hexdigest())
+    if key not in _SCRIPT_ANALYSES:
+        parser = _analyze_javascript if language == "javascript" else _analyze_typescript
+        _SCRIPT_ANALYSES[key] = parser(path, Path(root), text, node)
+    return copy.deepcopy(_SCRIPT_ANALYSES[key])
+
+
+_SCRIPT_ANALYSES: dict[tuple[str, str, str, str], dict] = {}
 
 
 def _javascript_functions(source: str) -> list[dict]:

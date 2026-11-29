@@ -57,9 +57,20 @@ def _features(root):
     return {"features": rows, **({} if rows else {"next": "forge expand <feature> --root ."})}
 
 
+def _failure_line(result) -> str:
+    """One human line for stderr: the state, the first concrete cause and the next command."""
+    error = result.get("error") if isinstance(result.get("error"), dict) else {}
+    cause = (error.get("message") or result.get("reason") or result.get("smoke_reason")
+             or next(iter(result.get("failures") or result.get("findings") or []), None) or "see the JSON above")
+    state = result.get("state") or ("blocked" if error else "failed")
+    nxt = result.get("next") or error.get("next")
+    return f"forge: {state}: {cause}" + (f" | next: {nxt}" if isinstance(nxt, str) else "")
+
+
 def _emit_outcome(result, *, passed):
     print(json.dumps(result, indent=2))
     if not passed:
+        print(_failure_line(result), file=sys.stderr)
         raise SystemExit(1)
 
 
@@ -110,8 +121,12 @@ def _status(root, feature):
             if phase in {"smoke", "ship"} and smoke.get("input_fingerprint") == "INVALID":
                 phase = "verify-tests"
             command = ["forge", phase, feature, *([] if phase in {"smoke", "ship"} else [ssat]), "--root", "."]
-            result["blocker"] = {key: blocker[key] for key in ("phase", "findings", "reason", "h")
+            result["blocker"] = {key: blocker[key] for key in ("phase", "findings", "reason", "failures", "h")
                                  if key in blocker}
+            causes = [unit.get("evidence") for unit in ((blocker.get("attribution") or {}).get("units") or [])
+                      if isinstance(unit, dict) and not unit.get("passed") and unit.get("evidence")]
+            if causes:  # the receipt's reason is often generic; the failing units say what to fix
+                result["blocker"]["evidence"] = causes[:5]
     if command[:1] == ["forge"]:
         result.update(_next([feature if arg == "<feature>" else ssat if arg == "<ssat.yaml>"
                              else str(root) if arg == "." else arg for arg in command]))
@@ -152,7 +167,13 @@ def _advance(root, feature, until=None):
         steps.append({"argv": argv, "rc": code})
         after = _status(root, feature)
         if code != 0:
+            steps[-1]["failed"] = output
+            if after.get("next_argv") and after["next_argv"] != argv and not after.get("human_gate"):
+                continue  # the failure re-routed status (e.g. stale tests -> verify-tests): run what it names now
             return after | {"steps": steps, "failed": output}, 1
+        if argv[1] == "architect" and isinstance(output, dict) and (output.get("report") or {}).get("created"):
+            # fresh stubs: running fill now can only fail, so stop cleanly at the human step
+            return after | {"steps": steps, "next_human": f"implement the bodies, then `forge advance {feature}`"}, 0
         if after["state"] == status["state"] and after.get("next_argv") == argv:
             return after | {"steps": steps, "stalled": True}, 1
     return _status(root, feature) | {"steps": steps, "max_steps": ADVANCE_MAX_STEPS}, 0
@@ -281,9 +302,24 @@ def _orchestrator_command(args, root):
     _emit_outcome(result, passed=result.get(key) is True or preview)
 
 
+def _rooted(root, value):
+    """A relative SSAT path means the project's file, as in every gate command, not the caller's cwd."""
+    path = Path(value)
+    return path if path.is_absolute() or path.exists() and not (root / path).exists() else root / path
+
+
+def _approved_ssat(root, feature):
+    """The SSAT the feature's architecture approval binds, when there is one."""
+    try:
+        approval = RunStore(root, feature, create=False).latest_receipt("architecture_approval", strict=True)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    return (approval or {}).get("ssat_path")
+
+
 def _run_challenge(args, root):
     from .gates.reverse_classical import verify_tests
-    gate = verify_tests(root, args.feature, Path(args.ssat)); attr = gate.attribution.to_dict()
+    gate = verify_tests(root, args.feature, _rooted(root, args.ssat)); attr = gate.attribution.to_dict()
     payload = {"schema": "factory.challenge.v1", "brick": "forgeline", "feature": args.feature,
                "stage": "verify_tests", "passed": gate.passed and attr["n_checked"] > 0,
                "mutants_total": attr["n_checked"], "mutants_killed": attr["n_passed"], "attribution": attr}
@@ -298,12 +334,16 @@ def _run_qa(args, root):
     from .source_scope import declared_paths
     from .ssat import load_ssat
     if not args.repo_wide and not args.ssat:
+        args.ssat = _approved_ssat(root, args.feature)
+    if not args.repo_wide and not args.ssat:
         print(json.dumps({"passed": False, "error": {"code": "E_SCOPE_REQUIRED", "message": "feature QA requires --ssat; --repo-wide is non-gating",
                           "next": f"forge qa {args.feature} --ssat <{args.feature}.ssat.yaml> --root ."}}, indent=2))
         raise SystemExit(2)
-    paths = None if args.repo_wide else declared_paths(root, load_ssat(Path(args.ssat)))
+    paths = None if args.repo_wide else declared_paths(root, load_ssat(_rooted(root, args.ssat)))
     result = qa_audit(root, source_paths=paths)
     print(json.dumps({"grade": result.grade, "passed": result.passed, "metrics": result.metrics, "findings": result.findings,
+                      "failures": [f"{unit.unit.removeprefix('qa_audit:')}: {unit.evidence}"
+                                   for unit in result.attribution.failures],
                       "attribution": result.attribution.to_dict()}, indent=2))
     if args.strict and not result.passed: raise SystemExit(1)
 
@@ -313,7 +353,8 @@ def _run_basic(args, root):
     if cmd == "version": _emit_version(args.json)
     elif cmd == "init":
         (root / ".forge").mkdir(parents=True, exist_ok=True); (root / "skills").mkdir(exist_ok=True)
-        print("ForgeLine initialized. Next: forge agent claude|codex, then forge expand <feature>")
+        print("ForgeLine initialized. Next: forge new <feature>, edit the starter SSAT and smoke manifest, "
+              "then forge advance <feature>")
     elif cmd == "new":
         from .starter import new_feature
         try:
@@ -349,6 +390,10 @@ def _run_basic(args, root):
                            "message": "--signing-key requires --compile"}}, passed=False)
         from .orchestrator import Orchestrator
         result = Orchestrator(root, args.feature).handoff_decisions(Path(args.spec))
+        if args.compile and result["state"] == "ready_to_compile" and result.get("spec_gated") is False:
+            result["state"] = "blocked"  # SpecLine refuses to hand off an ungated spec; compiling one is no better
+            result["error"] = {"code": "E_HANDOFF_UNGATED",
+                               "message": f"gate the spec first: specline gate spec {args.feature}"}
         if args.compile and result["state"] == "ready_to_compile":
             command = result["next_argv"]
             if args.signing_key:
