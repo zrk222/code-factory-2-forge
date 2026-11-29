@@ -18,12 +18,16 @@ Issues = "https://github.com/zrk222/code-factory-2-forge/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+factory = ["code-factory-1-spec", "code-factory-3-compile"]
 
 [project.scripts]
 forge = "forgeline.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["forgeline*"]
+
+[tool.setuptools.package-data]
+forgeline = ["demo_assets/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

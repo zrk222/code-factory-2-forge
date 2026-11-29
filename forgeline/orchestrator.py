@@ -206,8 +206,15 @@ def _verify_cache(store: RunStore, state: State, fingerprint: dict) -> tuple[dic
         note = "already shipped" if state == State.SHIPPED else "already verified"
         return {"verified": True, "note": note, "input_fingerprint": fingerprint["sha256"]}, previous
     if state == State.SHIPPED:
+        recorded = (previous or {}).get("input_components") or {}
+        feature = store.feature
         return {"verified": False,
                 "reason": "shipped artifact has stale verify-tests evidence; open a new feature run",
+                "changed": _changed_components(fingerprint.get("components") or {}, recorded),
+                "next": (f"a shipped run stays sealed: start a new run over the same files with "
+                         f"`forge expand {feature}_v2`, copy smoke/{feature}.json to smoke/{feature}_v2.json, "
+                         f"approve with `forge gate architected {feature}_v2 <ssat>`, then "
+                         f"`forge architect {feature}_v2 <ssat> --adopt-existing`"),
                 "input_fingerprint": fingerprint["sha256"],
                 "previous_fingerprint": previous.get("input_fingerprint") if previous else None}, previous
     return None, previous
@@ -509,7 +516,7 @@ class Orchestrator:
         feature_paths = declared_paths(self.root, ssat)
         g_ok, g = grumpy_review(self.root, source_paths=feature_paths)
         qa = qa_audit(self.root, source_paths=feature_paths)
-        all_findings = j + g + [f"{v.code} {v.message}" for v in erosion] + qa.findings
+        all_findings = j + g + [f"{v.code} {v.message}" for v in erosion] + qa.findings + qa.untested
         all_ok = j_ok and g_ok and not erosion and qa.passed
         review_attr = self._review_attribution(j_ok, j, g_ok, g, erosion, qa)
 
@@ -601,7 +608,10 @@ class Orchestrator:
             return {"state": "blocked", "error": {"code": "E_HANDOFF_PATH", "message": "handoff directory must be local"}}
         digest = hashlib.sha256(yaml_bytes).hexdigest()
         manifest = output / f"{self.feature}_decisions-{digest[:16]}.yaml"
-        goldens = root / "goldens" / f"{self.feature}_decisions" / "cases.jsonl"
+        # HSF reads goldens/<workflow_spec>/; SpecLine slugs the feature into that id (refund-portal -> refund_portal)
+        import specline.handoff as specline_handoff
+        workflow = getattr(specline_handoff, "workflow_id", lambda name: f"{name}_decisions")(self.feature)
+        goldens = root / "goldens" / workflow / "cases.jsonl"
         binding = {"decision_rules": len(rows), "spec_sha256": hashlib.sha256(raw).hexdigest(),
                    "hsf_spec_sha256": digest, "hsf_spec": manifest.relative_to(root).as_posix()}
         with self.store.operation():
@@ -614,7 +624,7 @@ class Orchestrator:
             latest = self.store.latest_receipt("handoff", strict=True)
             if not latest or any(latest.get(key) != value for key, value in binding.items()):
                 self.store._append(self.store._sealed({"phase": "handoff", **binding}))
-        plain = output / f"{self.feature}_decisions.yaml"
+        plain = output / f"{workflow}.yaml"
         supersedes = ({"supersedes": plain.relative_to(root).as_posix()}
                       if plain.is_file() and not plain.is_symlink() and plain.read_bytes() == yaml_bytes else {})
         return {
@@ -626,7 +636,10 @@ class Orchestrator:
             "hsf_spec_sha256": digest,
             "goldens": str(goldens),
             "cwd": str(root),
-            "next_argv": ["hsf", "compile", str(manifest), "--expected-spec-file-sha256", digest, "--json"],
+            "next_argv": (["hsf", "compile", str(manifest), "--expected-spec-file-sha256", digest, "--json"]
+                          if goldens.is_file() else ["hsf", "goldens-draft", str(manifest), "--root", str(root)]),
+            **({} if goldens.is_file() else
+               {"message": f"draft inputs, fill every expected answer, save as {goldens.relative_to(root).as_posix()}"}),
         }
 
     def smoke_gate(self, *, force: bool = False, _ship_retry=False) -> dict:
@@ -839,7 +852,9 @@ class Orchestrator:
         if self.store.state in {State.ARCH_GATED, State.TESTS_VERIFIED, State.SMOKED, State.SHIPPED} or retry_ship:
             smoke = self.smoke_gate(force=True, _ship_retry=True) if retry_ship else self.smoke_gate(force=True)
             if not smoke.get("smoked"):
-                return {"shipped": False, "reason": "fresh runtime smoke evidence required"}
+                return {"shipped": False, "reason": "fresh runtime smoke evidence required",
+                        **{key: smoke[key] for key in ("failures",) if key in smoke},
+                        **({"smoke_reason": smoke["reason"]} if smoke.get("reason") else {})}
         if self.store.state not in {State.SMOKED, State.SHIPPED}:
             return {"shipped": False, "reason": "runtime smoke gate not run - "
                     "call smoke_gate() before ship (behavior must be verified)."}

@@ -4,7 +4,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-SSAT = ROOT/"examples"/"notifier.ssat.yaml"
+SSAT = ROOT/"forgeline"/"demo_assets"/"notifier.ssat.yaml"
 
 @pytest.fixture()
 def proj(tmp_path):
@@ -74,3 +74,12 @@ def write_smoke_manifest(root, feature="notifier", passing=True):
     }]}
     (smoke/f"{feature}.json").write_text(json.dumps(manifest))
     return smoke/f"{feature}.json"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_parse_caches():
+    """Per-process parse caches must not carry one test's monkeypatched parser into the next."""
+    from forgeline import source_scope
+    source_scope._SCRIPT_ANALYSES.clear()
+    source_scope._typescript_module_path.cache_clear()
+    yield

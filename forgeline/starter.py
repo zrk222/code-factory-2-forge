@@ -15,7 +15,7 @@ modules:
     path: slices/{module}/core.py
     imports: []
     functions:
-      - name: run
+      - name: run_{module}
         args: ["value: str"]
         returns: "str"
         doc: "Replace with what this function does for {feature}."
@@ -25,7 +25,7 @@ invariants:
     forbid_pattern: "\\\\beval\\\\("
     scopes:
       - module: core
-        symbol: run
+        symbol: run_{module}
         max_lines: 40
 """
 
@@ -38,8 +38,8 @@ def _manifest(feature: str, module: str) -> dict:
             "name": "core_runtime",
             "kind": "python",
             "run": (f"import sys; sys.path.insert(0, '.')\n"
-                    f"from slices.{module}.core import run\n"
-                    f"raise SystemExit('edit smoke/{feature}.json: assert what run() must return')\n"),
+                    f"from slices.{module}.core import run_{module}\n"
+                    f"raise SystemExit('edit smoke/{feature}.json: assert what run_{module}() must return')\n"),
             "expect_exit": 0,
         }],
     }

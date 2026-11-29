@@ -21,9 +21,9 @@ def run() -> None:
 
     root = Path(tempfile.mkdtemp())
     (root / "skills").mkdir()
-    ssat_src = Path(__file__).resolve().parents[1] / "examples" / "notifier.ssat.yaml"
-    ssat = root / "notifier.ssat.yaml"
-    shutil.copy(ssat_src, ssat)
+    from importlib import resources
+    ssat = root / "notifier.ssat.yaml"  # packaged, so the demo works from a wheel, not only a checkout
+    ssat.write_bytes(resources.files("forgeline").joinpath("demo_assets/notifier.ssat.yaml").read_bytes())
 
     p(f"\n{C['b']}* ForgeLine - autonomous factory outer loop{C['x']}")
     p(f"{C['d']}  intent -> SSAT -> scaffold -> fill -> adversarial review -> ship{C['x']}\n")
