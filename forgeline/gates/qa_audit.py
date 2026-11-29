@@ -547,7 +547,8 @@ def _cached_contribution(path: Path, root: Path, cache: Path | None) -> dict:
         try:
             entry.parent.mkdir(parents=True, exist_ok=True)
             temporary = entry.with_suffix(f".{os.getpid()}.tmp")
-            temporary.write_text(json.dumps(contribution, sort_keys=True), encoding="utf-8")
+            # no sort_keys: dict key order is part of the printed report, so it must round-trip unchanged
+            temporary.write_text(json.dumps(contribution), encoding="utf-8")
             os.replace(temporary, entry)
         except OSError:
             pass  # a cache that cannot be written only costs speed

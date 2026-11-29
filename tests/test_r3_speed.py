@@ -26,8 +26,9 @@ def _repo(tmp_path):
 
 
 def _report(root):
+    """The report as printed: key order counts, so compare serialized text, not dict equality."""
     source_scope._SCRIPT_ANALYSES.clear()
-    return dataclasses.asdict(qa_audit(root))
+    return json.dumps(dataclasses.asdict(qa_audit(root)))
 
 
 def test_cold_and_warm_reports_are_identical(tmp_path, monkeypatch):
@@ -36,8 +37,8 @@ def test_cold_and_warm_reports_are_identical(tmp_path, monkeypatch):
     cold = _report(root)
     assert not (root / ".forge" / "qa-cache").exists()
     monkeypatch.setenv("FORGE_QA_CACHE", "1")
-    first, second = _report(root), _report(root)
-    assert cold == first == second
+    first, second, third = _report(root), _report(root), _report(root)
+    assert cold == first == second == third
     assert list((root / ".forge" / "qa-cache").glob("*.json"))
 
 
@@ -58,7 +59,7 @@ def test_cached_contribution_equals_a_fresh_one(tmp_path):
     fresh = _file_contribution(path, root)
     cache = root / ".forge" / "qa-cache"
     assert _cached_contribution(path, root, cache) == fresh
-    assert json.loads(json.dumps(_cached_contribution(path, root, cache))) == fresh
+    assert json.dumps(_cached_contribution(path, root, cache)) == json.dumps(fresh)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is unavailable")
