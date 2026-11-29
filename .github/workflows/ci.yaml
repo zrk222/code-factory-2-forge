@@ -44,6 +44,12 @@ jobs:
       - run: echo "${GITHUB_WORKSPACE}/.forge-tsc/node_modules/.bin" >> "$GITHUB_PATH"
       - run: echo "NODE_PATH=${GITHUB_WORKSPACE}/.forge-tsc/node_modules" >> "$GITHUB_ENV"
       - run: python -m pytest -q tests/test_forgeline.py -k typescript
+      - name: QA cache and batched parsing never change a report (cold == warm)
+        run: |
+          FORGE_QA_CACHE=0 forge qa --repo-wide --root . > cold.json
+          forge qa --repo-wide --root . > warm1.json
+          forge qa --repo-wide --root . > warm2.json
+          cmp cold.json warm1.json && cmp cold.json warm2.json
   cross-brick:
     # The SpecLine/HSF handoff tests skip without the sibling bricks; this job installs them so they run.
     runs-on: ubuntu-latest

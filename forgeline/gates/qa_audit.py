@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import ast
 import functools
+import hashlib
+import json
+import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from ..source_scope import SOURCE_SUFFIXES, analyze_source, iter_source_files, read_text
+from ..source_scope import (SOURCE_SUFFIXES, analyze_source, iter_source_files, prime_script_analyses,
+                            read_text, script_parser_identity)
 
 COMPLEXITY_LIMIT = 10
 
@@ -452,7 +457,78 @@ def qa_audit(src_dir: Path, *, source_paths: Iterable[Path] | None = None) -> QA
     code_files, test_files = _source_paths(root, source_paths, report)
     report.scope["code_files"] = [path.relative_to(root).as_posix() for path in code_files]
     test_text = "\n".join(text for path in test_files if (text := read_text(path, report.skipped_paths)) is not None)
+    prime_script_analyses(code_files, root)  # one Node process for every JS/TS file instead of one per file
+    cache = _qa_cache_dir(root)
     for path in code_files:
-        _record_source_file(report, path, root, test_text)
+        _apply_contribution(report, _cached_contribution(path, root, cache), test_text)
     _finalize_report(report)
     return report
+
+
+# Per-file QA facts that do not depend on the tests (functions, complexity, docs, parser status, security
+# findings) are cached by content. `tested`, every total and the grade are recomputed on each run.
+_CONTRIBUTION_FIELDS = ("function_inventory", "findings", "skipped_paths", "advisory_function_metrics",
+                        "unknown_security_calls")
+_CODE_IDENTITY = hashlib.sha256(b"".join(
+    Path(__file__).resolve().parent.parent.joinpath(name).read_bytes()
+    for name in ("gates/qa_audit.py", "source_scope.py"))).hexdigest()
+
+
+def _qa_cache_dir(root: Path) -> Path | None:
+    if os.environ.get("FORGE_QA_CACHE", "1") == "0":
+        return None
+    return root / ".forge" / "qa-cache"
+
+
+def _file_contribution(path: Path, root: Path) -> dict:
+    """What one source file adds to a report, measured against empty test text."""
+    part = QAReport()
+    _record_source_file(part, path, root, "")
+    prefix = path.relative_to(root).as_posix() + ":"
+    return {
+        "metrics": [{**metric, "name": metric["function"].removeprefix(prefix)} for metric in part.function_metrics],
+        **{name: getattr(part, name) for name in _CONTRIBUTION_FIELDS},
+        "security_deduction": 100 - part.security_score,
+        "inventory_complete": part.function_inventory_complete,
+    }
+
+
+def _cached_contribution(path: Path, root: Path, cache: Path | None) -> dict:
+    """Reuse a file's contribution when its bytes, location, parser and this QA code are unchanged."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return _file_contribution(path, root)
+    key = hashlib.sha256(json.dumps([
+        _CODE_IDENTITY, sys.version, script_parser_identity(path, root), str(root),
+        path.relative_to(root).as_posix(), hashlib.sha256(data).hexdigest()]).encode("utf-8")).hexdigest()
+    entry = cache / f"{key}.json" if cache is not None else None
+    if entry is not None:
+        try:
+            return json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    contribution = _file_contribution(path, root)
+    if entry is not None:
+        try:
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            temporary = entry.with_suffix(f".{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(contribution, sort_keys=True), encoding="utf-8")
+            os.replace(temporary, entry)
+        except OSError:
+            pass  # a cache that cannot be written only costs speed
+    return contribution
+
+
+def _apply_contribution(report: QAReport, contribution: dict, test_text: str) -> None:
+    for metric in contribution["metrics"]:
+        report.function_metrics.append({
+            "function": metric["function"], "complexity": metric["complexity"],
+            "tested": _mentioned(metric["name"], test_text) and not metric["name"].startswith("<anonymous"),
+            "documented": metric["documented"],
+        })
+    for name in _CONTRIBUTION_FIELDS:
+        getattr(report, name).extend(contribution[name])
+    report.security_score -= contribution["security_deduction"]
+    if not contribution["inventory_complete"]:
+        report.function_inventory_complete = False
