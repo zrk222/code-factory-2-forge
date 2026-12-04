@@ -53,7 +53,7 @@ class RejectionLedger:
             }, sort_keys=True) + "\n")
 
 
-def refine(evaluate, propose, apply, revert, root: Path, max_iters: int = 6) -> dict:
+def refine(evaluate, propose, apply, revert, root: Path, max_iters: int = 6, *, record=None) -> dict:
     previous = evaluate()
     no_win_streak = 0
     ledger = RejectionLedger(root)
@@ -64,12 +64,19 @@ def refine(evaluate, propose, apply, revert, root: Path, max_iters: int = 6) -> 
         edit = select_edit(failure_class)
         snapshot = apply(edit)
         current = evaluate()
-        if pareto_win(current, previous, target):
+        accepted = pareto_win(current, previous, target)
+        outcome = {"iteration": iteration + 1, "accepted": accepted, "edit": asdict(edit),
+                   "before_rates": previous, "after_rates": current}
+        if accepted:
+            if record:
+                record(outcome)
             previous = current
             no_win_streak = 0
             continue
         revert(snapshot)
         ledger.log(edit, previous, current)
+        if record:
+            record(outcome)
         no_win_streak += 1
         if no_win_streak >= 2:
             return {"converged": False, "reason": "plateau", "iters": iteration + 1}

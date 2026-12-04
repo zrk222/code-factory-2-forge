@@ -311,15 +311,15 @@ code cannot pass.
 **Recursive learning kernel** (`forge policy`, `forge demo-learning`) closes the
 loop the skill memory only started:
 - **observe** — a failure is recorded (as before)
-- **promote** — a failure seen ≥3× becomes an *enforced active constraint*
+- **promote** — three distinct source repairs, each backed by failed and passing
+  review receipts for the same approved contract, qualify a lesson for active policy
 - **validate** — when that constraint catches the same failure again, it's marked
   effective; the policy tracks prevention counts
 - **self-prune** — a promoted rule that never fires again goes to *probation*, so
   the policy doesn't ossify
 
-The factory's own run history becomes its QA policy, and that policy is measured,
-not assumed. `forge demo-learning` shows the full observe→promote→validate→prune
-cycle in 15 seconds.
+Run `forge demo-learning` to see why repeated notes stay advisory until a review
+receipt confirms each repair.
 
 **Escalating refine loop** — the review loop now gets stricter each attempt
 (normal → elevated "fix all findings" → final "human review required") instead
