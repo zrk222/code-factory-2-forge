@@ -99,6 +99,13 @@ files (`forge expand <feature>_v2`), copy `smoke/<feature>.json` to `smoke/<feat
 with `forge gate architected <feature>_v2 <ssat>`, then `forge architect <feature>_v2 <ssat> --adopt-existing`
 and `forge advance <feature>_v2`.
 
+For a workspace with a sealed HSF harness that supports `check --fail-fast`, run
+`forge advance <feature> --harness check` to check gates before review. Required failures
+stop advance and list the later tiers that were deferred. Unchanged gate inputs can reuse
+the harness's local cache. To let the harness run its configured repair and verify the result,
+explicitly use `--harness heal`. A passing repair still goes through the normal Forge review
+and approval flow.
+
 ## PR hardening loop
 
 `forge optimize-pr <feature>` is the senior-engineer review loop in executable

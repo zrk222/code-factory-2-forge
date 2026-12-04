@@ -3,6 +3,7 @@ block until edited."""
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -62,6 +63,69 @@ def test_advance_stops_on_a_failing_gate(proj, capsys):
     write_smoke_manifest(proj, passing=False)
     code, result = _cli(capsys, "advance", "notifier", "--root", str(proj))
     assert code == 1 and "failed" in result
+
+
+@pytest.mark.parametrize(
+    ("mode", "repair", "phases"),
+    [
+        ("check", "fix", ["check"]),
+        ("heal", "fix", ["check", "heal", "review"]),
+        ("heal", "weaken", ["check", "heal"]),
+        ("heal", "drift", ["check"]),
+    ],
+)
+def test_harness_handoff_before_review(proj, capsys, mode, repair, phases):
+    from inspect import signature
+
+    runner = pytest.importorskip("hsf.harness.gates")
+    if "fail_fast" not in signature(runner.run_gates).parameters:
+        pytest.skip("requires tiered HSF harness check")
+    import yaml
+    from hsf.harness.scaffold import init_harness, seal_protected
+    from hsf.harness.spec import load_harness
+
+    _to_filled(proj)
+    init_harness("notifier", proj, cf_mode="off")
+    (proj / "hsf.py").write_text("raise RuntimeError('workspace module must not shadow HSF')\n", encoding="utf-8")
+    spec_path = proj / "harness/harness.yaml"
+    protected_test = proj / "tests/harness-control.py"
+    protected_test.parent.mkdir(exist_ok=True)
+    protected_test.write_text("keep\n", encoding="utf-8")
+    (proj / "src").mkdir(exist_ok=True)
+    target = "tests/harness-control.py" if repair == "weaken" else "src/witness.txt"
+    repair_redirect = proj / "harness-repair.py"
+    repair_redirect.write_text(
+        f"from pathlib import Path\nPath({target!r}).write_text('fixed')\n", encoding="utf-8"
+    )
+    python = f'"{sys.executable}"'
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["gates"] = [
+        {"id": "early", "tier": 0, "run": python + ' -c "import os; assert os.path.isfile(\'src/witness.txt\')"',
+         "flake_retries": 0, "inputs": ["src/**"]},
+        {"id": "late", "tier": 1, "run": python + ' -c "print(1)"', "flake_retries": 0},
+    ]
+    spec["repair"] = {"command": python + ' "harness-repair.py"', "max_attempts": 1}
+    spec_path.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    seal_protected(proj, load_harness(proj))
+    if repair == "drift":
+        protected_test.write_text("drift\n", encoding="utf-8")
+
+    code, result = _cli(capsys, "advance", "notifier", "--root", str(proj), "--until", "reviewed",
+                        "--harness", mode)
+    steps = result["steps"]
+    assert [step["argv"][5] if step["argv"][0] == sys.executable else step["argv"][1] for step in steps] == phases
+    assert code == (0 if "review" in phases else 1)
+    if repair == "drift":
+        assert "protected file changed" in result["error"]["message"]
+    else:
+        assert steps[0]["output"]["deferred_gates"] == ["late"]
+        assert protected_test.read_text(encoding="utf-8") == "keep\n"
+    if "review" in phases:
+        assert steps[1]["output"]["status"] == "healthy"
+        assert (proj / "src/witness.txt").read_text(encoding="utf-8") == "fixed"
+    else:
+        assert result["error"]["code"] == "E_HARNESS"
+        assert not (proj / "src/witness.txt").exists()
 
 
 def test_new_starter_runs_expand_and_dry_run(tmp_path, capsys):
