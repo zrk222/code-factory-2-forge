@@ -167,6 +167,7 @@ class RunStore:
         self._append(receipt)
         self._write(after)
         self.pending.unlink()
+        return receipt
 
     def has_receipts(self) -> bool:
         return self.receipts.exists() and self.receipts.stat().st_size > 0
@@ -188,7 +189,26 @@ class RunStore:
     def receipt(self, **fields):
         with self._locked():
             self._settle_pending()
-            self._append(self._sealed(fields))
+            receipt = self._sealed(fields)
+            self._append(receipt)
+            return receipt
+
+    def factory_receipt(self, stage: str, ok: bool, native: dict) -> str | None:
+        """Publish the native evidence to the standard local FactoryLine receipt inbox."""
+        try:
+            from factoryline.contract import Receipt
+        except ModuleNotFoundError as error:
+            if error.name not in {"factoryline", "factoryline.contract"}:
+                raise
+            return None
+        root = self.root.resolve()
+        source = self.receipts.resolve().relative_to(root).as_posix()
+        receipt = Receipt("forgeline", stage, self.feature, ok, outputs={
+            "native_receipt": source,
+            "native_receipt_sha256": hashlib.sha256(self._line(native)).hexdigest(),
+            "native_evidence": native,
+        })
+        return receipt.write(root).relative_to(root).as_posix()
 
     def latest_receipts(
         self, phases: Iterable[str], *, strict: bool = False
@@ -196,8 +216,16 @@ class RunStore:
         """Return latest receipts from one fresh read of the full history."""
         requested = tuple(dict.fromkeys(phases))
         latest: dict[str, dict | None] = dict.fromkeys(requested)
+        for item in self.receipt_history(strict=strict):
+            phase = item.get("phase")
+            if isinstance(phase, str) and phase in latest:
+                latest[phase] = dict(item)
+        return latest
+
+    def receipt_history(self, *, strict: bool = False) -> Iterable[dict]:
+        """Yield the committed receipts without exposing any pending transition."""
         if not self.receipts.exists():
-            return latest
+            return
         pending, committed = self._pending_view()
         if pending and not committed:
             with self.receipts.open("rb") as stream:
@@ -215,12 +243,8 @@ class RunStore:
                 if strict:
                     raise ValueError("corrupt receipt history")
                 continue
-            if not isinstance(item, dict):
-                continue
-            phase = item.get("phase")
-            if isinstance(phase, str) and phase in latest:
-                latest[phase] = dict(item)
-        return latest
+            if isinstance(item, dict):
+                yield item
 
     def latest_receipt(self, phase: str, *, strict: bool = False) -> dict | None:
         """Return the most recent receipt for one phase without trusting state."""

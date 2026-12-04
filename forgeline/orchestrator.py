@@ -23,6 +23,16 @@ from . import __version__
 MAX_REFINE = 3
 
 
+def _review_inputs(ssat_path: Path, sources: list[Path]) -> dict:
+    """Bind the reviewed contract and source bytes for later repair verification."""
+    try:
+        contract = hashlib.sha256(ssat_path.read_bytes()).hexdigest()
+        hashes = sorted(hashlib.sha256(path.read_bytes()).hexdigest() for path in sources)
+    except OSError:
+        return {}
+    return {"contract": contract, "source": hashlib.sha256("".join(hashes).encode()).hexdigest()}
+
+
 class ContractApprovalError(ValueError):
     pass
 
@@ -411,7 +421,7 @@ class Orchestrator:
         }
         if dry_run:
             return result | {"requires_approval": not bool(matches_approval)}
-        self.store._transition(
+        native = self.store._transition(
             current, State.SCAFFOLDED,
             "adopt existing modules from SSAT" if adopt_existing else "scaffold from SSAT",
             phase="scaffold", ssat_path=binding["ssat_path"],
@@ -423,6 +433,7 @@ class Orchestrator:
             overwritten=[item.to_dict() for item in report.overwritten],
             skipped=[item.to_dict() for item in report.skipped],
         )
+        result["factory_receipt"] = self.store.factory_receipt("generate", True, native)
         return result
 
     def _run_jev_review(self, ssat_path: Path, material: dict, reviewer, deterministic: dict):
@@ -459,7 +470,9 @@ class Orchestrator:
     def _review_success(self, attempt, qa, attribution):
         if self.store.state != State.REVIEWED:
             self._advance(State.REVIEWED, f"review pass (attempt {attempt}, QA={qa.grade})")
+        promoted = LearningKernel(self.root).promote(lessons_for(self.root, "fill"))
         return {"reviewed": True, "attempt": attempt, "qa_grade": qa.grade,
+                "newly_promoted_constraints": promoted,
                 "qa_metrics": qa.metrics, "attribution": attribution}
 
     def _review_failure(self, attempt, qa, findings, attribution):
@@ -467,7 +480,7 @@ class Orchestrator:
             code = finding.split()[0].split("[")[0]
             record_lesson(self.root, phase="fill", failure_code=code, fix=finding, feature=self.feature)
         kernel = LearningKernel(self.root)
-        promoted = kernel.promote(lessons_for(self.root, "fill")); kernel.audit_effectiveness()
+        kernel.audit_effectiveness()
         if self.store.state != State.BLOCKED:
             self._advance(State.BLOCKED, f"review failed (attempt {attempt}, QA={qa.grade})", failed_gate="review")
         escalation = ("normal" if attempt == 1 else
@@ -475,7 +488,7 @@ class Orchestrator:
                       "final: exhausted - human review required")
         result = {"reviewed": False, "attempt": attempt, "qa_grade": qa.grade,
                   "qa_metrics": qa.metrics, "findings": findings,
-                  "newly_promoted_constraints": promoted, "escalation": escalation,
+                  "newly_promoted_constraints": [], "escalation": escalation,
                   "lessons_for_next": inject_lessons_block(self.root, "fill"),
                   "attribution": attribution}
         if attempt >= MAX_REFINE: result["exhausted"] = True
@@ -511,9 +524,11 @@ class Orchestrator:
             return {"reviewed": False, "error": phase_error}
         attempt = self.store.bump_attempt("review")
         kernel = LearningKernel(self.root)
+        feature_paths = declared_paths(self.root, ssat)
+        contract_path = self.root / (ssat_path or f"{self.feature}.ssat.yaml")
+        review_inputs = _review_inputs(contract_path, feature_paths)
         erosion = check_erosion(ssat, self.root)
         j_ok, j = judge_consistency(ssat, self.root, erosion=erosion)
-        feature_paths = declared_paths(self.root, ssat)
         if "review_scopes" in ssat:
             review_scopes = ssat["review_scopes"]
             g_ok, g = grumpy_review(
@@ -546,7 +561,9 @@ class Orchestrator:
         codes = [f.split()[0].split("[")[0] for f in all_findings]
         prevented = kernel.enforce(codes)
 
-        self.store.receipt(phase="review", attempt=attempt, judge_ok=j_ok,
+        current_inputs = _review_inputs(contract_path, feature_paths)
+        self.store.receipt(phase="review", attempt=attempt, judge_ok=j_ok, passed=bool(all_ok),
+                           review_inputs=review_inputs if review_inputs == current_inputs else {},
                            grumpy_ok=g_ok, erosion=len(erosion),
                            qa_grade=qa.grade, qa_metrics=qa.metrics,
                            active_constraints_fired=list(prevented.keys()),
@@ -803,7 +820,14 @@ class Orchestrator:
         controlled here. Learning state remains build-time only under `.forge/`.
         """
         from .refinement import refine
-        return refine(evaluate, propose, apply, revert, self.root, max_iters=max_iters)
+        receipts = []
+
+        def record(outcome):
+            native = self.store.receipt(phase="refine", **outcome)
+            receipts.append(self.store.factory_receipt("refine", outcome["accepted"], native))
+
+        result = refine(evaluate, propose, apply, revert, self.root, max_iters=max_iters, record=record)
+        return {**result, "factory_receipts": [path for path in receipts if path]}
 
     def _ship_intent(self, verify_intent: bool):
         if not verify_intent:

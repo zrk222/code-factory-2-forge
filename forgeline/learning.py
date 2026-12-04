@@ -13,8 +13,10 @@ Three tiers, each a ratchet:
 """
 from __future__ import annotations
 import json, datetime
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
+from .skill_memory import verified_repairs
+from .run_store import _atomic_write
 
 POLICY = "skills/active_policy.json"
 HISTORY = "skills/learning_history.jsonl"
@@ -27,6 +29,7 @@ class ActiveConstraint:
     rule: str                 # human-readable enforced rule
     promoted_from_count: int  # how many observations triggered promotion
     promoted_at: str
+    repair_evidence: list[dict] = field(default_factory=list)
     times_enforced: int = 0   # how often it has since blocked something
     prevented_recurrence: int = 0  # times it caught the same failure again
     status: str = "active"    # active | probation | retired
@@ -47,7 +50,7 @@ class LearningKernel:
     def _save_policy(self, p: dict):
         p["version"] = p.get("version", 0) + 1
         p["updated"] = _now()
-        self.policy_path.write_text(json.dumps(p, indent=2))
+        _atomic_write(self.policy_path, json.dumps(p, indent=2).encode())
 
     def _log(self, event: str, **f):
         f.update({"ts": _now(), "event": event})
@@ -55,17 +58,22 @@ class LearningKernel:
             fh.write(json.dumps(f, sort_keys=True) + "\n")
 
     def promote(self, lessons: list[dict]) -> list[str]:
-        """Tier 2: any lesson seen >= threshold becomes an active constraint.
+        """Tier 2: promote lessons with enough distinct verified repairs.
         Returns the codes newly promoted this cycle."""
         policy = self._load_policy(); newly = []
+        cache = {}
         for l in lessons:
             code = l["failure_code"]
-            if l["count"] >= self.threshold and code not in policy["constraints"]:
+            if not policy["constraints"].get(code, {}).get("repair_evidence"):
+                evidence = verified_repairs(self.root, l, cache)
+                if len(evidence) < max(1, self.threshold):
+                    continue
                 c = ActiveConstraint(code=code, rule=l["fix"],
-                                     promoted_from_count=l["count"], promoted_at=_now())
+                                     promoted_from_count=len(evidence), promoted_at=_now(),
+                                     repair_evidence=evidence)
                 policy["constraints"][code] = asdict(c)
                 newly.append(code)
-                self._log("promote", code=code, from_count=l["count"], rule=l["fix"])
+                self._log("promote", code=code, verified_repairs=len(evidence), rule=l["fix"])
         if newly:
             self._save_policy(policy)
         return newly
@@ -76,8 +84,10 @@ class LearningKernel:
         Returns {code: prevented_bool} for constraints that were relevant."""
         policy = self._load_policy(); result = {}
         for code in findings_codes:
-            if code in policy["constraints"]:
+            if policy["constraints"].get(code, {}).get("repair_evidence"):
                 c = policy["constraints"][code]
+                if c["status"] == "retired":
+                    continue
                 c["times_enforced"] += 1
                 c["prevented_recurrence"] += 1
                 result[code] = True
@@ -93,7 +103,7 @@ class LearningKernel:
         policy = self._load_policy()
         validated, probation = [], []
         for code, c in policy["constraints"].items():
-            if c["status"] == "retired":
+            if c["status"] == "retired" or not c.get("repair_evidence"):
                 continue
             if c["prevented_recurrence"] >= 1:
                 c["status"] = "active"; validated.append(code)
@@ -102,11 +112,12 @@ class LearningKernel:
                 self._log("probation", code=code, reason="never fired since promotion")
         self._save_policy(policy)
         return {"validated": validated, "probation": probation,
-                "total_active": sum(1 for c in policy["constraints"].values() if c["status"]=="active")}
+                "total_active": len(self.active_codes())}
 
     def active_codes(self) -> list[str]:
         policy = self._load_policy()
-        return [k for k,v in policy["constraints"].items() if v["status"] in ("active","probation")]
+        return [key for key, value in policy["constraints"].items()
+                if value.get("repair_evidence") and value["status"] in ("active", "probation")]
 
     def policy_summary(self) -> dict:
         policy = self._load_policy()

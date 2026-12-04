@@ -886,13 +886,43 @@ def test_refine_loop_records_skill_lessons(proj):
     lessons = (proj/"skills"/"lessons.jsonl")
     assert lessons.exists() and lessons.read_text().strip()
     assert "lessons_for_next" in r  # injected into next attempt's context
+    fill_good(proj)
+    assert o.review(proj/"notifier.ssat.yaml")["reviewed"]
+    reviews = [row for row in o.store.receipt_history(strict=True) if row.get("phase") == "review"]
+    failed, passed = reviews
+    assert failed["passed"] is False and passed["passed"] is True
+    assert failed["review_inputs"]["contract"] == passed["review_inputs"]["contract"]
+    assert failed["review_inputs"]["source"] != passed["review_inputs"]["source"]
+
+def _repair_receipts(root, finding, *, count=3):
+    from hashlib import sha256
+    from forgeline.skill_memory import record_lesson
+
+    code = finding.split()[0]
+    for index in range(count):
+        feature = f"repair-{index}"
+        store = RunStore(root, feature)
+        record_lesson(root, phase="fill", failure_code=code, fix=finding, feature=feature)
+        before = sha256(f"before {index}".encode()).hexdigest()
+        after = sha256(f"after {index}".encode()).hexdigest()
+        store.receipt(phase="review", passed=False, findings=[finding],
+                      review_inputs={"contract": "a" * 64, "source": before})
+        store.receipt(phase="review", passed=True, findings=[],
+                      review_inputs={"contract": "a" * 64, "source": after})
+
 
 def test_skill_lessons_promote_to_constraints(proj):
     from forgeline.skill_memory import record_lesson, promotable_constraints
+    finding = "A_TEST no test coverage"
     for _ in range(3):
-        record_lesson(proj, phase="fill", failure_code="A_EVAL", fix="never use eval", feature="x")
-    promo = promotable_constraints(proj, threshold=3)
-    assert any(p["failure_code"] == "A_EVAL" and p["count"] >= 3 for p in promo)
+        record_lesson(proj, phase="fill", failure_code="A_TEST", fix=finding, feature="x")
+    assert not promotable_constraints(proj)
+    _repair_receipts(proj, finding)
+    row, = promotable_constraints(proj)
+    assert len(row["repair_evidence"]) == 3
+    receipt = RunStore(proj, "repair-0").receipts
+    receipt.write_bytes(receipt.read_bytes().replace(b'"passed": true', b'"passed": false'))
+    assert not promotable_constraints(proj)
 
 def test_handoff_detects_decision_table(proj, monkeypatch):
     # simulate a spec with a decision table; specline may or may not be importable
@@ -1220,32 +1250,29 @@ def test_cli_requires_feature_scope_and_reports_machine_provenance(proj, capsys)
 
 def test_learning_kernel_promotes_recurring_lessons(proj):
     from forgeline.learning import LearningKernel
-    from forgeline.skill_memory import record_lesson, lessons_for
-    for _ in range(3):
-        record_lesson(proj, phase="fill", failure_code="A_EVAL", fix="never eval", feature="x")
+    from forgeline.skill_memory import lessons_for
+    _repair_receipts(proj, "A_TEST test obligation failed")
     k = LearningKernel(proj, promote_threshold=3)
     promoted = k.promote(lessons_for(proj, "fill"))
-    assert "A_EVAL" in promoted
-    assert "A_EVAL" in k.active_codes()
+    assert promoted == ["A_TEST"] and k.active_codes() == ["A_TEST"]
+    assert not k.promote(lessons_for(proj, "fill"))
 
 def test_learning_kernel_measures_effectiveness(proj):
     from forgeline.learning import LearningKernel
-    from forgeline.skill_memory import record_lesson, lessons_for
-    for _ in range(3):
-        record_lesson(proj, phase="fill", failure_code="A_EVAL", fix="no eval", feature="x")
+    from forgeline.skill_memory import lessons_for
+    _repair_receipts(proj, "A_TEST test obligation failed")
     k = LearningKernel(proj, promote_threshold=3)
     k.promote(lessons_for(proj, "fill"))
     # the constraint fires again (caught the same failure) => validated
-    prevented = k.enforce(["A_EVAL"])
-    assert prevented.get("A_EVAL") is True
+    prevented = k.enforce(["A_TEST"])
+    assert prevented.get("A_TEST") is True
     summary = k.policy_summary()
-    assert summary["constraints"]["A_EVAL"]["prevented"] >= 1
+    assert summary["constraints"]["A_TEST"]["prevented"] >= 1
 
 def test_learning_kernel_puts_dead_rules_on_probation(proj):
     from forgeline.learning import LearningKernel
-    from forgeline.skill_memory import record_lesson, lessons_for
-    for _ in range(3):
-        record_lesson(proj, phase="fill", failure_code="A_STALE", fix="x", feature="x")
+    from forgeline.skill_memory import lessons_for
+    _repair_receipts(proj, "A_STALE stale test")
     k = LearningKernel(proj, promote_threshold=3)
     k.promote(lessons_for(proj, "fill"))
     # never enforced -> audit puts it on probation (self-pruning policy)
@@ -1914,7 +1941,7 @@ def test_verify_tests_catches_trivially_true_assertion(proj):
     assert r["attribution"]["units"][0]["failure_class"] == "hollow_test"
 
 
-def test_verify_tests_honors_structural_exemption(proj):
+def test_verify_tests_honors_structural_exemption(proj, capsys):
     o = _to_arch_gated(proj)
     smoke = proj / "smoke"
     smoke.mkdir(exist_ok=True)
@@ -1939,6 +1966,17 @@ def test_verify_tests_honors_structural_exemption(proj):
     assert r["verified"] is True
     evidence = [unit["evidence"] for unit in r["attribution"]["units"]]
     assert any("exempt" in item for item in evidence)
+    from forgeline.cli import main
+
+    main(["challenge", "notifier", "notifier.ssat.yaml", "--root", str(proj)])
+    challenge = json.loads(capsys.readouterr().out)
+    assert challenge["passed"] and challenge["mutants_total"] == challenge["mutants_killed"] == 1
+    native = o.store.latest_receipt("challenge", strict=True)
+    assert native["ssat_sha256"] == hashlib.sha256((proj/"notifier.ssat.yaml").read_bytes()).hexdigest()
+    if challenge["factory_receipt"]:
+        exported = json.loads((proj / challenge["factory_receipt"]).read_bytes())
+        assert exported["outputs"]["native_evidence"] == native
+        assert exported["outputs"]["native_receipt_sha256"] == hashlib.sha256(RunStore._line(native)).hexdigest()
 
 
 def test_verify_tests_absent_field_defaults_strict(proj):
@@ -2165,6 +2203,9 @@ def test_orchestrator_refine_reverts_tree_byte_identically(proj):
     )
     assert result["reason"] == "plateau"
     assert target.read_bytes() == before
+    rows = [row for row in orchestrator.store.receipt_history(strict=True) if row.get("phase") == "refine"]
+    assert [row["iteration"] for row in rows] == [1, 2]
+    assert not any(row["accepted"] for row in rows)
 
 
 def test_optimize_pr_has_bounded_loop_and_approval_boundary(proj, monkeypatch):

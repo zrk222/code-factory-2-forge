@@ -352,10 +352,17 @@ def _approved_ssat(root, feature):
 
 def _run_challenge(args, root):
     from .gates.reverse_classical import verify_tests
-    gate = verify_tests(root, args.feature, _rooted(root, args.ssat)); attr = gate.attribution.to_dict()
+    store = RunStore(root, args.feature)
+    ssat = _rooted(root, args.ssat)
+    gate = verify_tests(root, args.feature, ssat); attr = gate.attribution.to_dict()
+    mutants = [unit for unit in gate.attribution.units
+               if unit.evidence.startswith(("correctly failed on stub: ", "check PASSED against an empty stub"))]
+    killed = sum(unit.passed and unit.evidence.startswith("correctly failed on stub: ") for unit in mutants)
     payload = {"schema": "factory.challenge.v1", "brick": "forgeline", "feature": args.feature,
-               "stage": "verify_tests", "passed": gate.passed and attr["n_checked"] > 0,
-               "mutants_total": attr["n_checked"], "mutants_killed": attr["n_passed"], "attribution": attr}
+               "stage": "verify_tests", "passed": gate.passed and 0 < killed == len(mutants),
+               "mutants_total": len(mutants), "mutants_killed": killed, "attribution": attr}
+    native = store.receipt(phase="challenge", ssat_sha256=hashlib.sha256(ssat.read_bytes()).hexdigest(), **payload)
+    payload["factory_receipt"] = store.factory_receipt("challenge", payload["passed"], native)
     out = Path(args.out) if args.out else root / ".forge" / args.feature / "challenge.json"
     out.parent.mkdir(parents=True, exist_ok=True); out.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     print(json.dumps(payload | {"receipt_path": str(out)}, indent=2))
