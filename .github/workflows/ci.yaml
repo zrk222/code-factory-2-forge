@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: zrk222/code-factory-3-compile
-          ref: f69487a76f84faab908b80a4f603c3eaa27bce4a
+          ref: 0a55cf9a8ebd3fd0fa4be906006d5c632ca94bcf
           path: .bricks/hsf
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -71,7 +71,7 @@ jobs:
       - run: python -m pip install -e ".[dev]" -e .bricks/specline -e .bricks/hsf
       - name: handoff tests run, none skipped
         run: |
-          python -m pytest -q -rs tests/test_speed_and_handoff.py tests/test_r2_ux.py tests/test_forgeline.py -k "handoff" | tee handoff.log
+          python -m pytest -q -rs tests/test_speed_and_handoff.py tests/test_r2_ux.py tests/test_forgeline.py tests/test_advance_and_starter.py -k "handoff" | tee handoff.log
           ! grep -q "SKIPPED" handoff.log
       - name: demo runs from a wheel, not only a checkout
         run: |

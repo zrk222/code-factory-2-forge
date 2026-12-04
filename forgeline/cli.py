@@ -153,9 +153,36 @@ def _run_captured(argv):
         return code, text.strip()
 
 
-def _advance(root, feature, until=None):
-    """Run what `forge status` names, step by step, until a human gate, a blocker, `until`, or no progress.
-    Adds no authority: every command it runs is one status already printed."""
+def _harness_step(root, phase, steps):
+    argv = [sys.executable, "-P", "-m", "hsf", "harness", phase, "--root", str(root), "--json"]
+    if phase == "check":
+        argv.append("--fail-fast")
+    completed = subprocess.run(argv, cwd=root, encoding="utf-8", errors="replace",
+                               capture_output=True, check=False)
+    try:
+        output = json.loads(completed.stdout)
+    except ValueError:
+        output = None
+    if not isinstance(output, dict):
+        output = {"message": completed.stderr.strip() or completed.stdout.strip() or "HSF emitted no result"}
+    steps.append({"argv": argv, "rc": completed.returncode, "output": output})
+    return completed.returncode, output
+
+
+def _harness_before_review(root, mode, steps):
+    code, output = _harness_step(root, "check", steps)
+    if code == 0 and output.get("passed") is True and output.get("gates"):
+        return None
+    if mode == "heal" and code == 1 and output.get("passed") is False:
+        code, output = _harness_step(root, "heal", steps)
+        if code == 0 and output.get("status") == "healthy":
+            return None
+    return {"code": "E_HARNESS", "message": output.get("message") or output.get("stop_reason")
+            or "HSF gates did not pass"}
+
+
+def _advance(root, feature, until=None, harness=None):
+    """Run the named Forge steps and, when requested, HSF before review."""
     steps = []
     for _ in range(ADVANCE_MAX_STEPS):
         status = _status(root, feature)
@@ -163,6 +190,10 @@ def _advance(root, feature, until=None):
                 or status.get("blocker", {}).get("code") == "E_UNKNOWN_BLOCKER"):
             return status | {"steps": steps}, 0
         argv = status["next_argv"]
+        if harness and argv[1] == "review":
+            error = _harness_before_review(root, harness, steps)
+            if error:
+                return status | {"steps": steps, "error": error}, 1
         code, output = _run_captured(argv[1:])
         steps.append({"argv": argv, "rc": code})
         after = _status(root, feature)
@@ -260,6 +291,8 @@ def _command_parser(sp, name):
         sp.add_argument("--check", action="store_true", help="run the manifest only: no state change, no receipt")
     elif name == "advance":
         feature(); root(); sp.add_argument("--until", help="stop once this state is reached")
+        sp.add_argument("--harness", choices=["check", "heal"],
+                        help="run sealed HSF gates before review; heal also permits configured repairs")
     elif name == "new":
         feature(); root()
     elif name not in {"demo", "demo-learning"}: feature(True); root()
@@ -362,7 +395,7 @@ def _run_basic(args, root):
         except FileExistsError as error:
             _emit_outcome({"created": [], "error": {"code": "E_EXISTS", "message": str(error)}}, passed=False)
     elif cmd == "advance":
-        result, code = _advance(root, args.feature, args.until)
+        result, code = _advance(root, args.feature, args.until, args.harness)
         _emit_outcome(result, passed=code == 0)
     elif cmd == "status":
         print(json.dumps(_status(root, args.feature) if args.feature else _features(root), indent=2))
