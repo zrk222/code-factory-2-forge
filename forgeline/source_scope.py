@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import atexit
 import copy
 import hashlib
 import json
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from functools import lru_cache
 from typing import Iterable
@@ -389,45 +391,205 @@ console.log(JSON.stringify({errors, functions, safe_sql_exec_spans: safeSqlExecS
 
 @lru_cache(maxsize=32)
 def _typescript_module_path(node: str, root: Path) -> str | None:
-    """Resolve a project's TypeScript compiler from the project, not ForgeLine (once per process and root)."""
-    resolver = "try { process.stdout.write(require.resolve('typescript')); } catch (_) { process.exit(1); }"
-    for candidate in (Path(root).resolve(), *Path(root).resolve().parents):
-        try:
-            completed = subprocess.run(
-                [node, "-e", resolver], cwd=candidate, capture_output=True,
-                text=True, timeout=10, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if completed.returncode == 0 and completed.stdout.strip():
-            return completed.stdout.strip()
-    return None
-
-
-def _typescript_compiler_parse(node: str, path: Path, root: Path, *, language: str = "typescript") -> dict | None:
-    """Use the nearest project compiler through a Windows-safe script file."""
-    compiler = _typescript_module_path(node, root)
-    if compiler is None:
-        return None
-    handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".cjs", delete=False)
+    """Resolve a project's TypeScript compiler from the project in one Node call."""
+    resolved = Path(root).resolve()
+    candidates = [str(resolved), *(str(parent) for parent in resolved.parents)]
+    resolver = (
+        "const paths = JSON.parse(process.argv[1]); "
+        "for (const p of paths) { "
+        "try { process.stdout.write(require.resolve('typescript', { paths: [p] })); process.exit(0); } "
+        "catch (_) {} } process.exit(1);"
+    )
     try:
-        with handle:
-            handle.write(_NODE_TYPESCRIPT_AST)
         completed = subprocess.run(
-            [node, handle.name, str(path), language], cwd=root,
-            env={**os.environ, "FORGELINE_TYPESCRIPT_PATH": compiler},
-            capture_output=True, text=True, timeout=10, check=False,
+            [node, "-e", resolver, json.dumps(candidates)],
+            cwd=resolved,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    finally:
-        Path(handle.name).unlink(missing_ok=True)
-    if completed.returncode != 0:
+    if completed.returncode == 0 and completed.stdout.strip():
+        return completed.stdout.strip()
+    return None
+
+
+_TS_WORKER_LOCK = threading.Lock()
+_TS_WORKERS: dict[tuple[str, str], "_TypeScriptAstWorker"] = {}
+_TS_PARSE_CACHE: dict[tuple[str, int, int, str, str], dict] = {}
+_TS_PARSE_CACHE_MAX = 256
+_COMPLEXITY_RE = re.compile(r"\b(?:if|for|while|case|catch)\b|&&|\|\||\?")
+_JSDOC_RE = re.compile(r"/\*\*[^*]*(?:\*(?!/)[^*]*)*\*/\s*$", re.DOTALL)
+
+
+def _node_worker_script() -> str:
+    # Wrap _NODE_TYPESCRIPT_AST body into a reusable line-protocol worker.
+    body = _NODE_TYPESCRIPT_AST.replace(
+        "const fs = require('fs');\nconst crypto = require('crypto');\nconst ts = require(process.env.FORGELINE_TYPESCRIPT_PATH || 'typescript');\n",
+        "",
+    ).replace(
+        "const argOffset = process.argv[1] && process.argv[1].endsWith('.cjs') ? 2 : 1;\n"
+        "const file = process.argv[argOffset];\n"
+        "const mode = process.argv[argOffset + 1];",
+        "",
+    ).replace(
+        "console.log(JSON.stringify({errors, functions, safe_sql_exec_spans: safeSqlExecSpans,\n"
+        "  safe_regexp_exec_spans: safeRegexpExecSpans, unknown_sql_execs: unknownSqlExecs, source_sha256: sourceSha256}));",
+        "return {errors, functions, safe_sql_exec_spans: safeSqlExecSpans, "
+        "safe_regexp_exec_spans: safeRegexpExecSpans, unknown_sql_execs: unknownSqlExecs, source_sha256: sourceSha256};",
+    )
+    return (
+        "const fs = require('fs');\n"
+        "const crypto = require('crypto');\n"
+        "const readline = require('readline');\n"
+        "const ts = require(process.env.FORGELINE_TYPESCRIPT_PATH || 'typescript');\n"
+        "function analyzeOne(file, mode) {\n"
+        f"{body}\n"
+        "}\n"
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });\n"
+        "rl.on('line', (line) => {\n"
+        "  if (!line.trim()) return;\n"
+        "  try {\n"
+        "    const req = JSON.parse(line);\n"
+        "    const data = analyzeOne(req.file, req.mode);\n"
+        "    process.stdout.write(JSON.stringify({ ok: true, data }) + '\\n');\n"
+        "  } catch (err) {\n"
+        "    process.stdout.write(JSON.stringify({ ok: false, error: String(err) }) + '\\n');\n"
+        "  }\n"
+        "});\n"
+    )
+
+
+class _TypeScriptAstWorker:
+    """Persistent Node process that amortizes TypeScript compiler startup across files."""
+
+    def __init__(self, node: str, compiler: str):
+        self.node = node
+        self.compiler = compiler
+        self._lock = threading.Lock()
+        self._script: Path | None = None
+        self._proc: subprocess.Popen[str] | None = None
+
+    def _start(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        self.close()
+        handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".cjs", delete=False)
+        try:
+            with handle:
+                handle.write(_node_worker_script())
+            self._script = Path(handle.name)
+            self._proc = subprocess.Popen(
+                [self.node, str(self._script)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "FORGELINE_TYPESCRIPT_PATH": self.compiler},
+            )
+            return True
+        except OSError:
+            self.close()
+            return False
+
+    def parse(self, path: Path, language: str) -> dict | None:
+        with self._lock:
+            if not self._start() or self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
+                return None
+            try:
+                self._proc.stdin.write(json.dumps({"file": str(path), "mode": language}) + "\n")
+                self._proc.stdin.flush()
+                line = self._proc.stdout.readline()
+                if not line:
+                    self.close()
+                    return None
+                payload = json.loads(line)
+                return payload.get("data") if payload.get("ok") else None
+            except (OSError, ValueError):
+                self.close()
+                return None
+
+    def close(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+                self._proc.terminate()
+                self._proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    self._proc.kill()
+                except OSError:
+                    pass
+            self._proc = None
+        if self._script is not None:
+            self._script.unlink(missing_ok=True)
+            self._script = None
+
+
+def _close_ts_workers() -> None:
+    with _TS_WORKER_LOCK:
+        for worker in _TS_WORKERS.values():
+            worker.close()
+        _TS_WORKERS.clear()
+
+
+atexit.register(_close_ts_workers)
+
+
+def _get_ts_worker(node: str, compiler: str) -> _TypeScriptAstWorker:
+    key = (node, compiler)
+    with _TS_WORKER_LOCK:
+        worker = _TS_WORKERS.get(key)
+        if worker is None:
+            worker = _TypeScriptAstWorker(node, compiler)
+            _TS_WORKERS[key] = worker
+        return worker
+
+
+def _typescript_compiler_parse(node: str, path: Path, root: Path, *, language: str = "typescript") -> dict | None:
+    """Use the nearest project compiler via a persistent worker with stat-keyed caching."""
+    compiler = _typescript_module_path(node, root)
+    if compiler is None:
         return None
+    cache_key: tuple[str, int, int, str, str] | None = None
     try:
-        return json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        return None
+        st = path.stat()
+        cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size, language, compiler)
+        cached = _TS_PARSE_CACHE.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+    except OSError:
+        cache_key = None
+
+    worker = _get_ts_worker(node, compiler)
+    result = worker.parse(path, language)
+    if result is None:
+        handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".cjs", delete=False)
+        try:
+            with handle:
+                handle.write(_NODE_TYPESCRIPT_AST)
+            completed = subprocess.run(
+                [node, handle.name, str(path), language], cwd=root,
+                env={**os.environ, "FORGELINE_TYPESCRIPT_PATH": compiler},
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            if completed.returncode == 0:
+                result = json.loads(completed.stdout)
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            result = None
+        finally:
+            Path(handle.name).unlink(missing_ok=True)
+
+    if result is not None and cache_key is not None:
+        if len(_TS_PARSE_CACHE) >= _TS_PARSE_CACHE_MAX:
+            _TS_PARSE_CACHE.clear()
+        _TS_PARSE_CACHE[cache_key] = copy.deepcopy(result)
+    return result
 
 
 @lru_cache(maxsize=8)
@@ -498,12 +660,12 @@ def _functions_from_patterns(source: str, patterns: tuple[re.Pattern[str], ...])
                             end = index + 1
                             break
             body = source[start:end]
-            complexity = 1 + len(re.findall(r"\b(?:if|for|while|case|catch)\b|&&|\|\||\?", body))
+            complexity = 1 + len(_COMPLEXITY_RE.findall(body))
             prefix = source[max(0, start - 400):start]
             functions.append({
                 "name": name,
                 "complexity": complexity,
-                "documented": bool(re.search(r"/\*\*[^*]*(?:\*(?!/)[^*]*)*\*/\s*$", prefix, re.DOTALL)),
+                "documented": bool(_JSDOC_RE.search(prefix)),
                 "public": bool(match.groupdict().get("exported")),
             })
     return functions
