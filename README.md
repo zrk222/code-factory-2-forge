@@ -167,9 +167,9 @@ or feature state. An intentional replacement requires `--force`; ForgeLine first
 `.forge/scaffold-backups/`, validates every generated file, and restores every
 modified target if any replacement fails. Python, JavaScript (including ESM
 `.mjs`), TypeScript, and TSX scaffolds use extension-specific generators and
-real syntax validation before a write. ForgeLine prefers the TypeScript compiler
+real syntax validation before a write. ForgeLine prefers the TypeScript 5 compiler
 when the project provides it; Node 22 validates ordinary `.ts` syntax without
-an npm dependency. TSX requires the TypeScript compiler and fails closed when it
+an npm dependency. TSX requires the TypeScript 5 compiler (`npm install -D typescript@5` in your project) and fails closed when it
 is unavailable. Unsupported extensions are rejected rather than receiving
 Python syntax.
 

@@ -115,6 +115,9 @@ _NODE_TYPESCRIPT_AST = r"""
 const fs = require('fs');
 const crypto = require('crypto');
 const ts = require(process.env.FORGELINE_TYPESCRIPT_PATH || 'typescript');
+if (!/^5\./.test(ts.version) || typeof ts.createSourceFile !== 'function') {
+  throw new Error('ForgeLine requires the TypeScript 5 compiler API');
+}
 const argOffset = process.argv[1] && process.argv[1].endsWith('.cjs') ? 2 : 1;
 const file = process.argv[argOffset];
 const mode = process.argv[argOffset + 1];
@@ -390,7 +393,15 @@ console.log(JSON.stringify({errors, functions, safe_sql_exec_spans: safeSqlExecS
 @lru_cache(maxsize=32)
 def _typescript_module_path(node: str, root: Path) -> str | None:
     """Resolve a project's TypeScript compiler from the project, not ForgeLine (once per process and root)."""
-    resolver = "try { process.stdout.write(require.resolve('typescript')); } catch (_) { process.exit(1); }"
+    resolver = r"""
+try {
+  const path = require.resolve('typescript');
+  const ts = require(path);
+  if (!/^5\./.test(ts.version) || typeof ts.createSourceFile !== 'function') process.exit(2);
+  process.stdout.write(path);
+} catch (_) { process.exit(1); }
+"""
+    resolver = " ".join(resolver.splitlines())
     for candidate in (Path(root).resolve(), *Path(root).resolve().parents):
         try:
             completed = subprocess.run(
@@ -401,6 +412,8 @@ def _typescript_module_path(node: str, root: Path) -> str | None:
             return None
         if completed.returncode == 0 and completed.stdout.strip():
             return completed.stdout.strip()
+        if completed.returncode == 2:
+            return None
     return None
 
 
@@ -535,13 +548,13 @@ def _validate_temporary_script(node: str, temporary: Path, target: Path, root: P
             raise ValueError("; ".join(compiler["errors"]))
         return "typescript-compiler"
     if target.suffix.lower() == ".tsx":
-        raise ValueError(f"TypeScript compiler is required to validate generated TSX for {target}")
+        raise ValueError(f"TypeScript 5 is required for TSX in {target}. Install it in the project with npm install -D typescript@5.")
     checked = _node_syntax_check(node, temporary, root, typescript=True)
     if checked.returncode == 0:
         return "node-strip-types"
     message = checked.stderr.strip()
     if "bad option" in message or "unknown option" in message:
-        raise ValueError(f"Node 22+ or the TypeScript compiler is required to validate generated TypeScript for {target}")
+        raise ValueError(f"Node 22+ or TypeScript 5 (npm install -D typescript@5) is required to validate generated TypeScript for {target}")
     raise ValueError(message or f"generated invalid TypeScript for {target}")
 
 
@@ -611,7 +624,7 @@ def _analyze_typescript(path: Path, root: Path, text: str, node: str, compiler=F
                 "parser": "typescript-compiler", "function_metrics_status": "exact"}
     if path.suffix.lower() == ".tsx":
         return {"status": "parser_unsupported", "language": "typescript", "text": text,
-                "reason": "TypeScript compiler is required for TSX"}
+                "reason": "TSX needs the TypeScript 5 compiler. Run npm install -D typescript@5 in the project."}
     try:
         checked = _node_syntax_check(node, path, root, typescript=True)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -623,7 +636,7 @@ def _analyze_typescript(path: Path, root: Path, text: str, node: str, compiler=F
     message = checked.stderr.strip()
     if "bad option" in message or "unknown option" in message:
         return {"status": "parser_unsupported", "language": "typescript", "text": text,
-                "reason": "Node 22+ or the TypeScript compiler is required"}
+                "reason": "Use Node 22+ or install TypeScript 5 in the project with npm install -D typescript@5."}
     return {"status": "syntax_error", "language": "typescript", "text": text,
             "error": message or "invalid TypeScript syntax"}
 

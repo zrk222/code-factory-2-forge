@@ -63,6 +63,24 @@ def test_cached_contribution_equals_a_fresh_one(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is unavailable")
+@pytest.mark.parametrize("version", [None, "7.0.2"])
+def test_tsx_without_supported_compiler_explains_setup(tmp_path, monkeypatch, version):
+    monkeypatch.delenv("NODE_PATH", raising=False)
+    if version:
+        compiler = tmp_path / "node_modules" / "typescript"
+        compiler.mkdir(parents=True)
+        (compiler / "index.js").write_text(
+            f"module.exports = {{version: '{version}', createSourceFile() {{}}}};",
+            encoding="utf-8",
+        )
+    page = tmp_path / "page.tsx"
+    page.write_text("export const Page = () => <main />;\n", encoding="utf-8")
+    result = source_scope.analyze_source(page, tmp_path)
+    assert result["status"] == "parser_unsupported"
+    assert "npm install -D typescript@5" in result["reason"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is unavailable")
 def test_batched_parse_matches_per_file_parse(tmp_path):
     root = _repo(tmp_path)
     paths = [root / "src" / "invoice.ts", root / "src" / "events.js"]
