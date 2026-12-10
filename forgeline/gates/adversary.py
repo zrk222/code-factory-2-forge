@@ -25,9 +25,9 @@ def _scoped_subprocess_nodes(root, review_scopes, declared_modules, source_paths
     """Resolve explicit adversary scopes against declared Python modules."""
     complaints = []
     if not isinstance(review_scopes, list) or not review_scopes:
-        return {}, ["A_REVIEW_SCOPE review_scopes must be a non-empty list"]
+        return {}, ["A_REVIEW_SCOPE review_scopes must be a non-empty list"], {}
     if not isinstance(declared_modules, list):
-        return {}, ["A_REVIEW_SCOPE declared SSAT modules are missing or invalid"]
+        return {}, ["A_REVIEW_SCOPE declared SSAT modules are missing or invalid"], {}
     modules = {}
     for module in declared_modules:
         if not isinstance(module, dict) or not isinstance(module.get("name"), str) or not isinstance(module.get("path"), str):
@@ -89,7 +89,7 @@ def _scoped_subprocess_nodes(root, review_scopes, declared_modules, source_paths
             complaints.append(f"A_REVIEW_SCOPE {module_name}.{symbol}: definition exceeds max_lines={max_lines}")
             continue
         by_path.setdefault(path, []).append(node)
-    return by_path, complaints
+    return by_path, complaints, parsed_by_path
 
 
 def _subprocess_in_scope(tree, scope):
@@ -126,10 +126,14 @@ def _subprocess_in_scope(tree, scope):
         return set()
 
     alias_groups = (subprocess_names, importlib_names, builtins_names, import_module_names, dynamic_import_names)
+    assign_nodes = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+    ]
     changed = True
     while changed:
         changed = False
-        for node in ast.walk(tree):
+        for node in assign_nodes:
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
                 value = node.value.id
                 targets = set().union(*(target_names(target) for target in node.targets))
@@ -184,9 +188,10 @@ def grumpy_review(
     src_dir = Path(src_dir).resolve(); complaints = []
     if source_paths is not None:
         source_paths = tuple(source_paths)
-    scoped_nodes = {}
+    scoped_nodes: dict[Path, list[ast.AST]] = {}
+    parsed_cache: dict[Path, dict] = {}
     if review_scopes is not _UNSET:
-        scoped_nodes, scope_errors = _scoped_subprocess_nodes(
+        scoped_nodes, scope_errors, parsed_cache = _scoped_subprocess_nodes(
             src_dir, review_scopes, declared_modules, source_paths
         )
         complaints.extend(scope_errors)
@@ -195,10 +200,13 @@ def grumpy_review(
         if source_paths is not None
         else iter_source_files(src_dir, suffixes=SOURCE_SUFFIXES)
     )
+    discovered_tests: list[Path] = []
     for p in inventory:
-        if p.name.startswith("test_") or p.parent.name in {"tests", "test", "__tests__"} or ".test." in p.name or ".spec." in p.name:
+        is_test = p.name.startswith("test_") or p.parent.name in {"tests", "test", "__tests__"} or ".test." in p.name or ".spec." in p.name
+        if is_test:
+            discovered_tests.append(p)
             continue
-        parsed = analyze_source(p, src_dir)
+        parsed = parsed_cache.get(p) or analyze_source(p, src_dir)
         text = parsed["text"]
         for needle, msg in DANGER.items():
             if needle == "subprocess" and p in scoped_nodes:
@@ -220,12 +228,14 @@ def grumpy_review(
         elif parsed["status"] == "parser_unsupported":
             complaints.append(f"A_PARSER_UNSUPPORTED {p.relative_to(src_dir).as_posix()}: {parsed.get('reason', parsed['language'])}")
     if require_tests:
-        test_inventory = (
-            iter_source_files(src_dir, paths=test_paths)
-            if test_paths is not None
-            else iter_source_files(src_dir, suffixes=SOURCE_SUFFIXES)
-        )
-        test_files = [p for p in test_inventory if p.name.startswith("test_") or p.parent.name in {"tests", "test", "__tests__"} or ".test." in p.name or ".spec." in p.name]
+        if test_paths is not None:
+            test_inventory = iter_source_files(src_dir, paths=test_paths)
+            test_files = [p for p in test_inventory if p.name.startswith("test_") or p.parent.name in {"tests", "test", "__tests__"} or ".test." in p.name or ".spec." in p.name]
+        elif source_paths is None:
+            test_files = discovered_tests
+        else:
+            test_inventory = iter_source_files(src_dir, suffixes=SOURCE_SUFFIXES)
+            test_files = [p for p in test_inventory if p.name.startswith("test_") or p.parent.name in {"tests", "test", "__tests__"} or ".test." in p.name or ".spec." in p.name]
         if not test_files:
             complaints.append("A_NO_PROOF no tests supplied — prove it works")
     return (len(complaints) == 0, complaints)
