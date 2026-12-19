@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse, hashlib, json, os, shlex, subprocess, sys
 from pathlib import Path
 from .states import State, IllegalTransition, blocked_gate, _NEXT_ACTION
-from .run_store import RunStore
+from .run_store import RunStore, _atomic_write
 
 _PHASE_COMMAND = {
     "fill": "fill", "review": "review", "arch_gate": "arch-gate",
@@ -364,7 +364,7 @@ def _run_challenge(args, root):
     native = store.receipt(phase="challenge", ssat_sha256=hashlib.sha256(ssat.read_bytes()).hexdigest(), **payload)
     payload["factory_receipt"] = store.factory_receipt("challenge", payload["passed"], native)
     out = Path(args.out) if args.out else root / ".forge" / args.feature / "challenge.json"
-    out.parent.mkdir(parents=True, exist_ok=True); out.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True); _atomic_write(out, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"))
     print(json.dumps(payload | {"receipt_path": str(out)}, indent=2))
     if not payload["passed"]: raise SystemExit(1)
 

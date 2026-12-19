@@ -142,6 +142,24 @@ def test_handoff_uses_the_slugged_goldens_directory(proj):
     assert ready["state"] == "ready_to_compile" and ready["next_argv"][:2] == ["hsf", "compile"]
 
 
+def test_handoff_blocks_when_specline_cannot_name_the_hsf_workflow(proj, monkeypatch):
+    specline_handoff = pytest.importorskip("specline.handoff")
+    from forgeline.orchestrator import Orchestrator
+    monkeypatch.delattr(specline_handoff, "workflow_id", raising=False)  # SpecLine < 0.6.0
+    (proj / "specs").mkdir()
+    (proj / "specs" / "pay-out.md").write_text(SPEC, encoding="utf-8")
+    result = Orchestrator(proj, "pay-out").handoff_decisions(Path("specs/pay-out.md"))
+    assert result["state"] == "blocked"
+    assert result["error"]["code"] == "E_SPECLINE_TOO_OLD"
+    assert "0.6.0" in result["error"]["message"]
+    assert not (proj / "handoff").exists()
+
+
+def test_factory_extra_pins_bricks_that_agree_on_the_goldens_directory():
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'factory = ["code-factory-1-spec>=0.6.0", "code-factory-3-compile>=0.6.1"]' in text
+
+
 def test_handoff_compile_refuses_an_ungated_spec(proj, capsys):
     pytest.importorskip("specline.gates")
     (proj / "specs").mkdir()
