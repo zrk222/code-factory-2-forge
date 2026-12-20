@@ -18,7 +18,7 @@ Issues = "https://github.com/zrk222/code-factory-2-forge/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
-factory = ["code-factory-1-spec", "code-factory-3-compile"]
+factory = ["code-factory-1-spec>=0.6.0", "code-factory-3-compile>=0.6.1"]
 
 [project.scripts]
 forge = "forgeline.cli:main"

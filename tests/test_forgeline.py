@@ -1941,7 +1941,7 @@ def test_verify_tests_catches_trivially_true_assertion(proj):
     assert r["attribution"]["units"][0]["failure_class"] == "hollow_test"
 
 
-def test_verify_tests_honors_structural_exemption(proj, capsys):
+def test_verify_tests_honors_structural_exemption(proj, capsys, monkeypatch):
     o = _to_arch_gated(proj)
     smoke = proj / "smoke"
     smoke.mkdir(exist_ok=True)
@@ -1966,10 +1966,16 @@ def test_verify_tests_honors_structural_exemption(proj, capsys):
     assert r["verified"] is True
     evidence = [unit["evidence"] for unit in r["attribution"]["units"]]
     assert any("exempt" in item for item in evidence)
+    import forgeline.cli as forge_cli
     from forgeline.cli import main
 
+    atomic_writes = []
+    real_atomic_write = forge_cli._atomic_write
+    monkeypatch.setattr(forge_cli, "_atomic_write",
+                        lambda path, data: (atomic_writes.append(Path(path)), real_atomic_write(path, data))[1])
     main(["challenge", "notifier", "notifier.ssat.yaml", "--root", str(proj)])
     challenge = json.loads(capsys.readouterr().out)
+    assert proj / ".forge" / "notifier" / "challenge.json" in atomic_writes
     assert challenge["passed"] and challenge["mutants_total"] == challenge["mutants_killed"] == 1
     native = o.store.latest_receipt("challenge", strict=True)
     assert native["ssat_sha256"] == hashlib.sha256((proj/"notifier.ssat.yaml").read_bytes()).hexdigest()

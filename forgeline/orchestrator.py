@@ -3,7 +3,7 @@ governance and HSF for decision compilation when a spec carries a decision
 table. Everything is a receipt; every gate failure records a skill lesson and
 routes to the refine loop."""
 from __future__ import annotations
-import hashlib, json, shutil, sys, os
+import hashlib, json, re, shutil, sys, os
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -242,6 +242,9 @@ def _smoke_execution(store: RunStore, root: Path, feature: str, inputs: dict):
         report = SmokeReport()
         report.add("evidence", False, f"smoke evidence invalid: {error}")
     return report
+
+
+_HSF_WORKFLOW_ID = re.compile(r"[a-z][a-z0-9_]*")
 
 
 def _export_staged(handoff_to_hsf, staging: Path, feature: str) -> bytes:
@@ -616,9 +619,21 @@ class Orchestrator:
         try:
             from specline.handoff import handoff_to_hsf
             from specline.spec_lint import decision_rows
+            import specline.handoff as specline_handoff
         except ImportError:
             return {"state": "blocked", "error": {"code": "E_SPECLINE_REQUIRED",
                                                  "message": "install code-factory-1-spec"}}
+        # HSF reads goldens/<workflow_spec>/; SpecLine >= 0.6.0 slugs the feature into that id
+        # (refund-portal -> refund_portal). Older SpecLine has no workflow_id, and its unslugged
+        # `<feature>_decisions` is only right when it is already a valid HSF id.
+        workflow_id = getattr(specline_handoff, "workflow_id", None)
+        workflow = workflow_id(self.feature) if workflow_id else f"{self.feature}_decisions"
+        if not _HSF_WORKFLOW_ID.fullmatch(workflow):
+            return {"state": "blocked", "error": {
+                "code": "E_SPECLINE_TOO_OLD",
+                "message": (f"feature {self.feature!r} needs code-factory-1-spec>=0.6.0 to map it to a valid "
+                            "HSF workflow id and goldens directory"),
+                "next": "python -m pip install -U \"code-factory-1-spec>=0.6.0\""}}
         root = self.root.resolve()
         source = (root / spec_path).resolve()
         try:
@@ -646,9 +661,6 @@ class Orchestrator:
             return {"state": "blocked", "error": {"code": "E_HANDOFF_PATH", "message": "handoff directory must be local"}}
         digest = hashlib.sha256(yaml_bytes).hexdigest()
         manifest = output / f"{self.feature}_decisions-{digest[:16]}.yaml"
-        # HSF reads goldens/<workflow_spec>/; SpecLine slugs the feature into that id (refund-portal -> refund_portal)
-        import specline.handoff as specline_handoff
-        workflow = getattr(specline_handoff, "workflow_id", lambda name: f"{name}_decisions")(self.feature)
         goldens = root / "goldens" / workflow / "cases.jsonl"
         binding = {"decision_rules": len(rows), "spec_sha256": hashlib.sha256(raw).hexdigest(),
                    "hsf_spec_sha256": digest, "hsf_spec": manifest.relative_to(root).as_posix()}
